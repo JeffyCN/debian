@@ -96,11 +96,21 @@ if [ -f packages/PACKAGES-MANIFEST.sha256 ]; then
 fi
 
 # ---- coverage self-check: every group mk-rootfs-trixie.sh installs
-#      must be present after fetch (fail BEFORE the build, not mid-build) ----
+#      must be present after fetch (fail BEFORE the build, not mid-build).
+#      Closed-source groups are only required with ROCKCHIP_SDK_EXTRAS=1. ----
+EXTRAS="${ROCKCHIP_SDK_EXTRAS:-0}"
+EXTRAS_GROUPS="rkaiq rkisp rknpu2 rknpu3"
 missing=0
 for g in $(grep -o '/packages/[a-z0-9._-]*/' mk-rootfs-trixie.sh | sort -u | sed 's#^/packages/##; s#/$##'); do
 	[ "$g" = "custom" ] && continue
 	if ! ls "$DEST"/arm64/"$g"/*.deb >/dev/null 2>&1; then
+		case " $EXTRAS_GROUPS " in
+			*" $g "*)
+				if [ "$EXTRAS" = "0" ]; then
+					echo "[fetch] extras group '$g' skipped (ROCKCHIP_SDK_EXTRAS=0)"
+					continue
+				fi ;;
+		esac
 		case "$g" in
 			chromium)
 				case " $COMPONENTS " in
