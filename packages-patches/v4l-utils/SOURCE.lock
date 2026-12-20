@@ -1,0 +1,5 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=debian-dsc
+SOURCE_URL=https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/v/v4l-utils/v4l-utils_1.30.1-1.dsc
+DSC_SHA256=a74845771eb5de24f7e5a4211e7b9b8c17109e515fe035f9a5d837db7521c499
+UPSTREAM_VER=1.30.1-1

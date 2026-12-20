@@ -1,0 +1,6 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=debian-dsc
+SOURCE_URL=https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/m/mutter/mutter_48.7-0+deb13u1.dsc
+DSC_SHA256=65ccc1a12e1ebe34f17b1d8338ee7692a0b3fce58cce45a62c96e4dacb9223e2
+UPSTREAM_VER=48.7-0+deb13u1
+PATCH_DIR=mutter/48.7

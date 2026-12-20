@@ -138,14 +138,21 @@ lock_field() { # <file> <KEY> -> value on stdout
 
 build_pkg() {
 	local name="$1"
-	local lockdir="packages-patches/$name"
-	local lock="$lockdir/SOURCE.lock"
+	local patchbase="packages-patches/$name"
+	local patchdir
+	patchdir=$(lock_field "packages-patches/$name/SOURCE.lock" PATCH_DIR 2>/dev/null || true)
+	[ -f "packages-patches/$name/SOURCE.lock" ] || { echo "ERROR: packages-patches/$name/SOURCE.lock not found" >&2; exit 1; }
+	if [ -n "$patchdir" ]; then
+		patchbase="packages-patches/$patchdir"
+	fi
+	local lock="packages-patches/$name/SOURCE.lock"
 	[ -f "$lock" ] || { echo "ERROR: $lock not found" >&2; exit 1; }
-	local origin url rev dscsha
+	local origin url rev dscsha patchdir
 	origin=$(lock_field "$lock" ORIGIN_TYPE)
 	url=$(lock_field "$lock" SOURCE_URL)
 	rev=$(lock_field "$lock" SRCREV)
 	dscsha=$(lock_field "$lock" DSC_SHA256)
+	patchdir=$(lock_field "$lock" PATCH_DIR)
 	[ -n "$origin" ] && [ -n "$url" ] || { echo "ERROR: $lock missing ORIGIN_TYPE/SOURCE_URL" >&2; exit 1; }
 
 	local srcdir="$SRCBUILD/$name"
@@ -177,12 +184,12 @@ build_pkg() {
 	fi
 
 	# overlay packaging rules and apply patches
-	if [ -d "$lockdir/debian" ]; then
-		echo "[build-pkg] overlaying packaging rules from $lockdir/debian/"
-		rsync -a "$lockdir/debian/" "$srcdir/debian/"
+	if [ -d "$patchbase/debian" ]; then
+		echo "[build-pkg] overlaying packaging rules from $patchbase/debian/"
+		rsync -a "$patchbase/debian/" "$srcdir/debian/"
 	fi
-	if ls "$lockdir"/*.patch >/dev/null 2>&1; then
-		for p in $(ls "$lockdir"/*.patch | sort); do
+	if ls "$patchbase"/*.patch >/dev/null 2>&1; then
+		for p in $(ls "$patchbase"/*.patch | sort); do
 			echo "[build-pkg] applying $(basename "$p")"
 			patch -d "$srcdir" -p1 --forward < "$p"
 		done

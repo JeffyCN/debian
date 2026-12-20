@@ -1,0 +1,6 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=debian-dsc
+SOURCE_URL=https://snapshot.debian.org/file/43a3c3be1d631e6a2d6cf66452a114f7747fe6f9
+DSC_SHA256=669a8a84f1a7f9418540ac6b79f6e34ec92bb8578b388ee890803c417141cde4
+UPSTREAM_VER=1.26.10-1
+PATCH_DIR=gstreamer1/gst1-plugins-good

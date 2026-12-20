@@ -1,0 +1,5 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=debian-dsc
+SOURCE_URL=https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/c/cheese/cheese_44.1-5.dsc
+DSC_SHA256=06f696bb629ccb940316bc3fc77adf41562742d2f3bcc0d9b3a8c402ffe300d5
+UPSTREAM_VER=44.1-5

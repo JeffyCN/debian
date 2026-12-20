@@ -1,0 +1,6 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=github
+SOURCE_URL=https://github.com/JeffyCN/libv4l-rkmpp
+SRCREV=83d2eb6057a347f1f8bfa9d9dab04763c214e3a0
+TAG=1.9.0
+UPSTREAM_VER=1.9.0

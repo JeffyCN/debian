@@ -1,0 +1,6 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=debian-dsc
+SOURCE_URL=https://snapshot.debian.org/file/b76bd6394970244661ee588c3ba5b15a5d03428b
+DSC_SHA256=19f755847b0d87c20dc789d31e5782824c239477847296bb7d32cd2421a57db7
+UPSTREAM_VER=14.0.2-5
+PATCH_DIR=weston/14.0.2

@@ -1,0 +1,176 @@
+# Rockchip Debian SDK (public edition)
+
+Public, standalone rootfs SDK for Rockchip platforms, built from vanilla
+Debian `trixie` plus this repository's Rockchip customization layer.
+
+The git repository is 100% pure text (< 5 MB). All prebuilt Rockchip
+custom `.deb` packages are distributed as GitHub Release assets and are
+fetched with a dual SHA256 lock. Every custom package can also be rebuilt
+from source, and user applications can be built and packaged for the
+target, using `scripts/rockchip-build-pkg.sh`.
+
+## Host requirements
+
+Debian-based host (tested on Debian 12/13, x86_64), root or sudo:
+
+```
+sudo apt-get install binfmt-support qemu-user-static debootstrap live-build
+```
+
+Verify:
+
+```
+lb --version
+test -x /usr/bin/qemu-aarch64-static && echo qemu ok
+test -e /proc/sys/fs/binfmt_misc/qemu-aarch64 && echo binfmt ok
+```
+
+## Standard build path (public, standalone)
+
+```
+git clone https://github.com/JeffyCN/debian.git
+cd debian
+./scripts/rockchip-fetch-external.sh          # SHA256-locked custom assets
+RELEASE=trixie TARGET=desktop ARCH=arm64 ./mk-base-debian.sh
+RELEASE=trixie ARCH=arm64 ./mk-rootfs.sh
+./mk-image.sh
+```
+
+Outputs (actual names verified in the cleanroom run, see the table below):
+
+| step | output |
+| --- | --- |
+| mk-base-debian.sh | `rockchip-debian-trixie-<date>-<n>.tar.gz` (base rootfs tar) |
+| mk-rootfs.sh | `./binary/` (populated rootfs tree) + `binary/rootfs-packages.txt` |
+| mk-image.sh | `rockchip-rootfs.img` (ext4) + `BUILD-RECEIPT.txt` |
+
+Fast light build without the browser:
+
+```
+./scripts/rockchip-fetch-external.sh --without-chromium
+RELEASE=trixie ARCH=arm64 WITH_CHROMIUM=0 ./mk-rootfs-trixie.sh
+```
+
+Offline asset mirror (no GitHub access needed):
+
+```
+# download the two release tarballs into a directory, e.g. ./assets
+./scripts/rockchip-fetch-external.sh --local ./assets
+```
+
+## What the fetch script guarantees
+
+`scripts/rockchip-fetch-external.sh` verifies, in order, and aborts on any
+mismatch before any build step runs:
+
+1. asset tarball SHA256 == the full digest embedded in the script;
+2. per-file SHA256 of every `.deb` against the manifest shipped inside
+   the asset;
+3. the repo-level `packages/PACKAGES-MANIFEST.sha256`;
+4. coverage self-check: every package group referenced by
+   `mk-rootfs-trixie.sh` exists under `packages/arm64/` (closed-source
+   groups are only required with `ROCKCHIP_SDK_EXTRAS=1`).
+
+## Release assets
+
+| asset | contents | size |
+| --- | --- | --- |
+| `rockchip-custom-core-arm64-<tag>.tar.zst` | A-level patched Debian desktop/multimedia packages (weston, mutter, wayland, libdrm, v4l-utils, gstreamer suites, cheese, libcamera, totem) + B-level vendor packages (mpp, librga2, gst-rkmpp, libv4l-rkmpp, libdrm-cursor, libmali) incl. `-dev` headers | ~87 MB |
+| `rockchip-custom-chromium-arm64-<tag>.tar.zst` | chromium-ozone-wayland (Rockchip Wayland/V4L2 patches) | ~121 MB |
+
+Excluded by policy (see the matrix below): unmodified upstream Debian
+packages (installed from the archive instead), all `-dbgsym` debug
+symbol packages, `-doc` subpackages, and the C-level closed-source
+vendor stack.
+
+## Package matrix
+
+| level | packages | binary asset | rootfs install |
+| --- | --- | --- | --- |
+| A-mod (Debian source + Rockchip patches, patches in `packages-patches/`) | weston, mutter, wayland, libdrm, v4l-utils, gstreamer1.0 + base/good/bad suites, cheese, libcamera, chromium | release assets | local `.deb` |
+| B-vendor (public vendor source, source locks in `packages-patches/*/SOURCE.lock`) | mpp, librga2, gst-rkmpp, libv4l-rkmpp, libdrm-cursor, libmali | release assets | local `.deb` |
+| upstream unmodified | glmark2 (verified unmodified Debian packaging; changelog/debian-only, no Rockchip patch), all remaining desktop packages | none | `apt-get install` from trixie / trixie-backports |
+| C-grade closed source (rkaiq, rkisp, rknpu2, rknpu3, NPU firmware `overlay-firmware`) | vendor binaries | NOT distributed | skipped with `ROCKCHIP_SDK_EXTRAS=0` (default); full-SDK users set `EXTRAS=1` and provide `packages/` locally |
+
+`libmali` ships the per-chip GPU runtime (g610/g310/g52/g31) under the
+original vendor license terms carried inside each `.deb`
+(`/usr/share/doc/libmali-*/copyright`).
+
+## Developer path: rebuild a custom package from source
+
+```
+./scripts/rockchip-build-pkg.sh --pkg weston        # any locked package
+./scripts/rockchip-build-pkg.sh --pkg libv4l-rkmpp
+./scripts/rockchip-build-pkg.sh --pkg weston --dry-run
+```
+
+`packages-patches/<source>/SOURCE.lock` pins the exact source: a
+40-hex commit for vendor git sources, or the SHA256 of a pinned
+`.dsc` for Debian sources (snapshot.debian.org links are permanent).
+`PATCH_DIR` in the lock points at the patch set for sources whose
+patches live in a differently named directory (e.g. the gstreamer
+suites under `gstreamer1/`). The build runs in an arm64 chroot made
+from the base rootfs tar (no cross toolchain configuration) and the
+resulting `.deb`s land in `packages-local/arm64/<name>/`, which
+`mk-rootfs-trixie.sh` consumes with an explicit `[LOCAL-OVERRIDE]`
+over the fetched asset on the next run.
+
+Source name mapping: `rga2` rootfs group = `linux-rga` source lock,
+`gst-rkmpp` group = `gstreamer-rockchip` source lock.
+
+Chromium is NOT rebuildable this way (heavyweight cross build);
+see `packages-patches/chromium/REBUILD-NOTE.md`.
+
+## Developer path: build your own application
+
+```
+./scripts/rockchip-build-pkg.sh --app /path/to/my-app
+```
+
+Projects with `debian/control` are built with `dpkg-buildpackage`;
+plain CMake/Meson/Makefile projects are built and wrapped into
+`packages-local/arm64/custom/local-<name>_<version>_arm64.deb`, which
+`mk-rootfs-trixie.sh` auto-installs into the rootfs. The chroot
+pre-installs all Rockchip `-dev` headers (mpp, librga, libdrm,
+wayland, gstreamer, libmali) from the fetched assets. See
+`examples/rk-drm-mpp-hello/` for a minimal working project.
+
+## Build-time knobs
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `RELEASE` / `TARGET` / `ARCH` | trixie / desktop / arm64 (must be passed to `mk-base-debian.sh`) | distro, variant, architecture; public assets are arm64-only |
+| `VERSION` | release | `debug` additionally overlays `overlay-debug` (internal SDK only) |
+| `ROCKCHIP_SDK_EXTRAS` | 0 | 1 stages rkisp/rkaiq/rknpu2/rknpu3 + `overlay-firmware` (closed source, not in public assets) |
+| `WITH_CHROMIUM` | 1 | 0 skips the browser (fast light build) |
+| `DEBIAN_MIRROR` / `DEBIAN_SECURITY_MIRROR` | tuna, https | apt mirrors for live-build and the chroot |
+| `DEBIAN_APT_SECURE` | true | live-build apt signature verification |
+| `DEBIAN_SNAPSHOT` | unset | pin the chroot apt archive to a `snapshot.debian.org` timestamp (sets `Acquire::Check-Valid-Until=false`) |
+| `ROOTFS_DNS_SERVERS` | 8.8.8.8 127.0.0.53 114.114.114.114 | nameservers written into the rootfs/build chroot |
+
+## Internal full-SDK path
+
+Inside the full Rockchip SDK tree, keep the local `packages/`,
+`overlay-firmware/` and `overlay-debug/` directories and set
+`ROCKCHIP_SDK_EXTRAS=1` (and `VERSION=debug` if wanted); everything
+else works identically. The two paths are intentionally divergent:
+the public path never touches closed-source vendor binaries.
+
+## Pre-push gate
+
+Run before publishing the repository:
+
+```
+./scripts/rockchip-prepush-check.sh
+```
+
+It enforces: tracked tree < 5 MB, no file over 1 MB, no binary
+artifacts (`.deb`/`.tar`/`.zst`/`.img`/...) tracked or in history, and
+zero internal/intranet residue in tracked files.
+
+## License notes
+
+This repository carries text only: scripts, live-build configuration,
+rootfs overlay configuration, packaging patches and source locks.
+The distributed prebuilt packages carry their own licenses inside each
+`.deb` (`/usr/share/doc/<pkg>/copyright`).

@@ -1,0 +1,5 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=debian-dsc
+SOURCE_URL=https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/libd/libdrm/libdrm_2.4.124-2.dsc
+DSC_SHA256=0eed1a7c8557fc6e1637a882753e406685f43d2174fa12c060f3e7c741a12144
+UPSTREAM_VER=2.4.124-2

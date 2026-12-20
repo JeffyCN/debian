@@ -3,14 +3,17 @@
 A set of shell scripts that will build GNU/Linux distribution rootfs image
 for rockchip platform.
 
+> NOTE: For the public standalone build path (no internal SDK), follow
+> `README.rockchip` first: fetch the prebuilt custom package assets, then
+> run the standard `mk-base-debian.sh` / `mk-rootfs.sh` / `mk-image.sh`
+> chain as documented there.
+
 ## Available Distro
 
 * Debian 13 (Trixie-X11 and Wayland)~~
 
 ```
-sudo apt-get install binfmt-support qemu-user-static
-sudo dpkg -i ubuntu-build-service/packages/*
-sudo apt-get install -f
+sudo apt-get install binfmt-support qemu-user-static debootstrap live-build
 ```
 
 ## Usage for 32bit Debian 13 (Trixie-32)

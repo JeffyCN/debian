@@ -1,0 +1,6 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=debian-dsc
+SOURCE_URL=https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/w/wayland/wayland_1.23.1-3.dsc
+DSC_SHA256=03b4da461e507338731b86183e989e0e9c3fa28f34d8739f0b30d8dd9b88bce8
+UPSTREAM_VER=1.23.1-3
+PATCH_DIR=wayland/1.23.1-2

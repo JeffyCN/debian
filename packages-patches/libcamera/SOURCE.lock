@@ -1,0 +1,5 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=debian-dsc
+SOURCE_URL=https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/libc/libcamera/libcamera_0.7.1-1~bpo13+1.dsc
+DSC_SHA256=fbf90fda427b7297e4d77283b3c71f0019e6be602579a7b6431f754ffbd37472
+UPSTREAM_VER=0.7.1-1~bpo13+1

@@ -1,0 +1,6 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=github
+SOURCE_URL=https://github.com/JeffyCN/mirrors
+SRCREV=9ebca5aec5a79d244b4425c47a422708e1697706
+BRANCH=mpp
+UPSTREAM_VER=1.5.0

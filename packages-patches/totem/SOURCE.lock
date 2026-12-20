@@ -1,0 +1,5 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=debian-dsc
+SOURCE_URL=https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/t/totem/totem_43.2-3.dsc
+DSC_SHA256=070bfe277886251c378fe4fe5f9b4dc6812aa5b66747b16b9c3f7d43cb90c233
+UPSTREAM_VER=43.2-3
