@@ -344,7 +344,8 @@ pkg_install "libdrm-cursor" /packages/libdrm-cursor/*.deb
 #  unmodified upstream Debian binaries, no local patch needed)
 # ============================================================
 step "Install glmark2 benchmark"
-pkg_install "glmark2" glmark2 || \
+pkg_install "glmark2 (Wayland flavors)" glmark2-wayland glmark2-es2-wayland || \
+	pkg_install "glmark2" glmark2 || \
 	echo -e "\033[33m  [WARN] glmark2 not available from apt, skipping\033[0m"
 
 # ============================================================
