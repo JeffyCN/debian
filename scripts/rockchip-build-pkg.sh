@@ -125,7 +125,7 @@ ensure_chroot() {
 		sudo chroot "$CHROOT" env DEBIAN_FRONTEND=noninteractive \
 			apt-get install -y --no-install-recommends \
 			build-essential debhelper devscripts dh-make quilt \
-			cmake meson ninja-build pkg-config git ca-certificates
+			cmake meson ninja-build pkg-config git ca-certificates zstd
 		cleanup_mounts
 	fi
 	# Rockchip development headers from the fetched assets (installed once).
@@ -162,7 +162,9 @@ ensure_chroot() {
 }
 
 in_chroot() {
-	sudo chroot "$CHROOT" /bin/bash -c "$*"
+	# TMPDIR and friends from the host point at paths that do not exist
+	# inside the chroot and break dpkg-deb/ar temp files.
+	sudo env -u TMPDIR -u TMP -u TEMP -u TEMPDIR chroot "$CHROOT" /bin/bash -c "$*"
 }
 
 # ---- --pkg mode ----------------------------------------------------
