@@ -110,6 +110,12 @@ ensure_chroot() {
 			sudo rsync -a "$CHROOT/binary/" "$CHROOT/" && sudo rm -rf "$CHROOT/binary"
 		fi
 	fi
+	# stage the fetched custom packages (incl. -dev headers) into the chroot
+	if [ -d packages/$ARCH ] && [ ! -d "$CHROOT/packages/$ARCH" ]; then
+		echo "[build-pkg] staging packages/$ARCH into the build chroot"
+		sudo mkdir -p "$CHROOT/packages"
+		sudo cp -rpf packages/$ARCH "$CHROOT/packages/"
+	fi
 	# Build tooling: installed once, cached for later runs
 	if ! sudo chroot "$CHROOT" dpkg-query -W -f='${Status}' build-essential 2>/dev/null | grep -q 'ok installed'; then
 		echo "[build-pkg] installing build tooling (once)"
@@ -120,14 +126,23 @@ ensure_chroot() {
 			apt-get install -y --no-install-recommends \
 			build-essential debhelper devscripts dh-make quilt \
 			cmake meson ninja-build pkg-config git ca-certificates
-		# Rockchip development headers from the fetched assets
-		sudo chroot "$CHROOT" env DEBIAN_FRONTEND=noninteractive \
-			apt-get install -y \
-			$(cd "$CHROOT" && ls packages/*/*-dev_*.deb packages/*/*-dev-*.deb 2>/dev/null || true) \
-			$(cd "$CHROOT" && ls packages/*/*gir*.deb 2>/dev/null || true) \
-			$(cd "$CHROOT" && ls packages/*/libmali/*.deb 2>/dev/null || true) \
-			|| true
 		cleanup_mounts
+	fi
+	# Rockchip development headers from the fetched assets (installed once)
+	if [ ! -e "$CHROOT/.rockchip-dev-installed" ]; then
+		local devlist
+		devlist=$(cd "$CHROOT" && ls packages/$ARCH/*/*-dev*.deb packages/$ARCH/*/*gir*.deb packages/$ARCH/libmali/*.deb 2>/dev/null || true)
+		if [ -n "$devlist" ]; then
+			echo "[build-pkg] installing Rockchip -dev packages ($(echo "$devlist" | wc -l) debs)"
+			write_dns
+			mount_chroot
+			sudo chroot "$CHROOT" env DEBIAN_FRONTEND=noninteractive \
+				apt-get install -y $devlist
+			cleanup_mounts
+		else
+			echo "[build-pkg][WARN] no -dev packages staged (run scripts/rockchip-fetch-external.sh first)" >&2
+		fi
+		sudo touch "$CHROOT/.rockchip-dev-installed"
 	fi
 }
 
