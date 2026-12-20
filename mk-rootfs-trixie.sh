@@ -38,6 +38,10 @@ echo -e "\033[36m Extract image \033[0m"
 sudo tar -xpf rockchip-debian-trixie-*.tar.gz
 
 # packages folder: packages-local/$ARCH/<group> overrides packages/$ARCH/<group>
+if [ ! -d packages/$ARCH ]; then
+	echo "ERROR: packages/$ARCH not found. Run ./scripts/rockchip-fetch-external.sh first" >&2
+	exit 1
+fi
 sudo mkdir -p $TARGET_ROOTFS_DIR/packages
 for group_dir in packages/$ARCH/*/; do
 	group=$(basename "$group_dir")
