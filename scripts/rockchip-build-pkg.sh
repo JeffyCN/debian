@@ -131,7 +131,7 @@ ensure_chroot() {
 	# Rockchip development headers from the fetched assets (installed once)
 	if [ ! -e "$CHROOT/.rockchip-dev-installed" ]; then
 		local devlist
-		devlist=$(cd "$CHROOT" && ls packages/$ARCH/*/*-dev*.deb packages/$ARCH/*/*gir*.deb packages/$ARCH/libmali/*.deb 2>/dev/null || true)
+		devlist=$(cd "$CHROOT" && ls packages/$ARCH/*/*-dev*.deb packages/$ARCH/*/*gir*.deb packages/$ARCH/libmali/*.deb 2>/dev/null | sed 's#^#/#' || true)
 		if [ -n "$devlist" ]; then
 			echo "[build-pkg] installing Rockchip -dev packages ($(echo "$devlist" | wc -l) debs)"
 			write_dns
