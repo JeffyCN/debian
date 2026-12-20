@@ -1,0 +1,7 @@
+# Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
+ORIGIN_TYPE=internal
+UPSTREAM_VER=1.4.1
+# The former github.com/JeffyCN/libdrm-cursor repository is currently
+# unavailable (404) and there is no mirrors branch. The prebuilt asset
+# in the GitHub Release is the supported distribution path; update this
+# lock if the public source repository is re-published.

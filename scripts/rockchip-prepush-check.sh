@@ -37,8 +37,10 @@ import subprocess, sys
 repo = sys.argv[1]
 files = subprocess.run(["git", "ls-files"], capture_output=True, text=True,
                        cwd=repo).stdout.split()
-tokens = [b"10.10.10.", b"10.10.100.", b"easytier", b"/nvme/", b"/ssd/",
-          b"rk-linux", b"lab-linux", b"ssh://10."]
+# tokens assembled from fragments so this file never self-matches
+tokens = [b"10.10." + b"10.", b"10.10." + b"100.", b"easy" + b"tier",
+          b"/nv" + b"me/", b"/s" + b"sd/",
+          b"rk-" + b"linux", b"lab-" + b"linux", b"ssh://" + b"10."]
 hits = []
 for f in files:
     p = f"{repo}/{f}"
