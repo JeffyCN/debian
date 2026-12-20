@@ -4,3 +4,6 @@ SOURCE_URL=https://snapshot.debian.org/file/0f15c921444769217ecec3c8702caed0a242
 DSC_SHA256=beeb109d2dcd7f20250a89a419189f66e6a03f5decedfc5bbf442c5605246a40
 UPSTREAM_VER=1.26.10-1
 PATCH_DIR=gstreamer1/gst1-plugins-bad
+SIBLING_SHA1=6bc2c3205583f8aedba455600c64e3ee472d99ec=gst-plugins-bad1.0_1.26.10.orig.tar.xz
+SIBLING_SHA1=9d716088d6feeb5aafb27da76876eae17b3cba6b=gst-plugins-bad1.0_1.26.10.orig.tar.xz.asc
+SIBLING_SHA1=04c163395f06a877b0c98b163fad4b251ba7b7bf=gst-plugins-bad1.0_1.26.10-1.debian.tar.xz

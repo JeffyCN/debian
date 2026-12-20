@@ -4,3 +4,6 @@ SOURCE_URL=https://snapshot.debian.org/file/b2a3a991ca3048c1b91988c9c4d2d98639a6
 DSC_SHA256=0a89ce3c6ee47c9b0a3db79d61d6b5c31bcb82cc03ebbe6d326025508db3ba87
 UPSTREAM_VER=1.26.10-1
 PATCH_DIR=gstreamer1/gstreamer1
+SIBLING_SHA1=6cc1906cb8e93bd5e51d7b5fc50255d4fffb4a35=gstreamer1.0_1.26.10.orig.tar.xz
+SIBLING_SHA1=17d93631f4cd45711e232050b4f3dbcecbba4a76=gstreamer1.0_1.26.10.orig.tar.xz.asc
+SIBLING_SHA1=280f920ff78b783f5c6fcdfe3261232b865474b3=gstreamer1.0_1.26.10-1.debian.tar.xz

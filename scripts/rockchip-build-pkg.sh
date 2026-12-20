@@ -173,10 +173,60 @@ build_pkg() {
 		[ -n "$dscsha" ] || { echo "ERROR: $lock missing DSC_SHA256" >&2; exit 1; }
 		rm -rf "$srcdir" && mkdir -p "$srcdir"
 		local dsc="$srcdir/$(basename "$url")"
-		curl -fSL --retry 3 -o "$dsc" "$url"
+		curl -fsSL --retry 3 -o "$dsc" "$url"
 		local got
 		got=$(sha256sum "$dsc" | cut -d' ' -f1)
 		[ "$got" = "$dscsha" ] || { echo "FATAL: $name .dsc SHA256 mismatch (want $dscsha got $got)" >&2; exit 1; }
+		# fetch every sibling listed in the dsc's Checksums-Sha256 section,
+		# sha256-verified. Sibling lookup: SIBLING_SHA1=<sha1>=<basename>
+		# entries in the lock (snapshot.debian.org serves files by sha1),
+		# otherwise the same pool directory as the .dsc.
+		local dirn
+		dirn=$(dirname "$url")
+		python3 - "$dsc" "$srcdir" "$dirn" "$lock" <<'PYDSC'
+import re, os, subprocess, sys
+dsc, outdir, dirn, lock = sys.argv[1:5]
+lines = open(dsc, encoding="utf-8", errors="replace").read().splitlines()
+sec = None
+for i, l in enumerate(lines):
+	if l.startswith("Checksums-Sha256:"):
+		sec = lines[i + 1:]
+		break
+if sec is None:
+	print("FATAL: no Checksums-Sha256 section in dsc", file=sys.stderr)
+	sys.exit(1)
+sib = {}
+for l in open(lock, encoding="utf-8"):
+	m = re.match(r"SIBLING_SHA1=([0-9a-f]{40})=(.+)$", l.strip())
+	if m:
+		sib[m.group(2)] = m.group(1)
+for l in sec:
+	l = l.strip()
+	if l.startswith("Files:"):
+		break
+	if not l:
+		continue
+	parts = l.split()
+	if len(parts) != 3:
+		continue
+	sha, _size, path = parts
+	name = path.rsplit("/", 1)[-1]
+	dst = os.path.join(outdir, name)
+	if os.path.exists(dst):
+		continue
+	if name in sib:
+		url = f"https://snapshot.debian.org/file/{sib[name]}"
+	elif "/" in path:
+		url = f"{dirn}/{path.rsplit('/', 1)[-1]}"
+	else:
+		url = f"{dirn}/{name}"
+	subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", dst, url], check=True)
+	got = subprocess.run(["sha256sum", dst], capture_output=True, text=True).stdout.split()[0]
+	if got != sha:
+		print(f"FATAL: sibling {name} sha256 mismatch (want {sha} got {got})", file=sys.stderr)
+		sys.exit(1)
+	print(f"[build-pkg] sibling {name} sha256 OK")
+PYDSC
 		( cd "$srcdir" && dpkg-source -x "$(basename "$url")" src )
 		srcdir="$srcdir/src"
 	else
