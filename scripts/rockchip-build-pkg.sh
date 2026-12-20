@@ -152,7 +152,7 @@ ensure_chroot() {
 			mount_chroot
 			sudo chroot "$CHROOT" apt-get update -qq
 			sudo chroot "$CHROOT" env DEBIAN_FRONTEND=noninteractive \
-				apt-get install -y $devlist
+				apt-get install -y --allow-downgrades $devlist
 			cleanup_mounts
 		else
 			echo "[build-pkg][WARN] no -dev packages staged (run scripts/rockchip-fetch-external.sh first)" >&2
