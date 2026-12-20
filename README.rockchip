@@ -36,13 +36,23 @@ RELEASE=trixie ARCH=arm64 ./mk-rootfs.sh
 ./mk-image.sh
 ```
 
-Outputs (actual names verified in the cleanroom run, see the table below):
+Outputs (actual names and hashes from the 2026-12-20/21 cleanroom run):
 
-| step | output |
-| --- | --- |
-| mk-base-debian.sh | `rockchip-debian-trixie-<date>-<n>.tar.gz` (base rootfs tar) |
-| mk-rootfs.sh | `./binary/` (populated rootfs tree) + `binary/rootfs-packages.txt` |
-| mk-image.sh | `rockchip-rootfs.img` (ext4) + `BUILD-RECEIPT.txt` |
+| step | output | actual (cleanroom run) |
+| --- | --- | --- |
+| mk-base-debian.sh | `rockchip-debian-trixie-<date>-<n>.tar.gz` | 1.23 GB, sha256 `e24bf789cfd3093d...42643`, ~3.5 h via qemu (1146+ desktop packages) |
+| mk-rootfs.sh | `./binary/` + `binary/rootfs-packages.txt` | 1374 packages installed, ~1.5 h |
+| mk-image.sh | `rockchip-rootfs.img` + `BUILD-RECEIPT.txt` | 3.68 GB, sha256 `75ab06862d99f708...c6253d3dd`, ~1 min |
+| fetch (assets) | `packages/arm64/<group>/*.deb` | 77 debs, dual SHA256 lock verified, exit 0 |
+| build-pkg --pkg | `packages-local/arm64/<name>/` | libv4l-rkmpp (git lock) + weston (dsc lock + 102 patches) dry-runs exit 0 |
+| build-pkg --app | `packages-local/arm64/custom/*.deb` | `local-rk-drm-mpp-hello_0.1.0_arm64.deb` built and auto-installed into the image (`/usr/local/bin/rk-drm-mpp-hello`) |
+
+Product acceptance on the built image: weston 14.0.2-5, libmutter-16-0
+48.7-0+deb13u1, libcamera0.7 0.7.1-1~bpo13+1, chromium-ozone-wayland
+150.0.7871.186, mpp 1.5.0-1, librga2 2.2.0-1, gst-rkmpp 1.14-4,
+libv4l-rkmpp 1.9.0-1, libdrm-cursor 1.4.1-1 all present; zero
+rkaiq/rkisp/rknpu packages (ROCKCHIP_SDK_EXTRAS=0); glmark2 installed
+from the archive; full-image intranet-residue byte scan clean.
 
 Fast light build without the browser:
 
