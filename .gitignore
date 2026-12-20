@@ -1,0 +1,32 @@
+# Local build artifacts and fetched/staged binaries (never commit)
+/packages/
+!/packages/PACKAGES-MANIFEST.sha256
+/packages-local/
+/overlay-firmware/
+/overlay-debug/
+/binary/
+/rockchip-debian-*.tar.gz
+/rockchip-debian-*.tar.gz.md5sums
+/rockchip-debian-*.tar.gz.sha1sums
+/rockchip-debian-*.tar.gz.build-log
+/rockchip-rootfs.img
+/BUILD-RECEIPT.txt
+/build-chroot-*/
+/.build-chroot-*/
+/.src-build/
+/assets/
+
+# live-build working files inside the variant directories
+ubuntu-build-service/*/config/
+ubuntu-build-service/*/cache/
+ubuntu-build-service/*/chroot/
+ubuntu-build-service/*/binary/
+ubuntu-build-service/*/auto/
+ubuntu-build-service/*/*.log
+ubuntu-build-service/*/packages/
+
+# any binary package artifacts anywhere in the tree
+*.deb
+*.tar.zst
+*.changes
+*.buildinfo

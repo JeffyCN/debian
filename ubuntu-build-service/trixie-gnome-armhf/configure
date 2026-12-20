@@ -1,0 +1,57 @@
+#!/bin/sh
+
+# (C) 2012-2016 Fathi Boudra <fathi.boudra@linaro.org>
+# (C) 2026 Caesar Wang <wxt@rock-chips.com>
+
+# Create configuration for live-build.
+
+# You need live-build package installed.
+
+set -e
+
+# Mirror / security mirror / apt signature verification are parameterizable
+# (defaults follow the public Slim Path A+ ruling: https + apt-secure true).
+DEBIAN_MIRROR="${DEBIAN_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/debian}"
+DEBIAN_SECURITY_MIRROR="${DEBIAN_SECURITY_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/debian-security}"
+DEBIAN_APT_SECURE="${DEBIAN_APT_SECURE:-true}"
+
+echo "I: create configuration"
+export LB_BOOTSTRAP_INCLUDE="apt-transport-https gnupg"
+lb config \
+ --mirror-bootstrap "$DEBIAN_MIRROR" \
+ --mirror-chroot "$DEBIAN_MIRROR" \
+ --mirror-chroot-security "$DEBIAN_SECURITY_MIRROR" \
+ --mirror-binary "$DEBIAN_MIRROR" \
+ --mirror-binary-security "$DEBIAN_SECURITY_MIRROR" \
+ --apt-indices false \
+ --apt-recommends false \
+ --apt-secure "$DEBIAN_APT_SECURE" \
+ --architectures armhf \
+ --archive-areas 'main contrib' \
+ --backports false \
+ --binary-filesystem ext4 \
+ --binary-images tar \
+ --bootappend-live "hostname=debian username=rockchip" \
+ --bootstrap-qemu-arch armhf \
+ --bootstrap-qemu-static /usr/bin/qemu-arm-static \
+ --cache false \
+ --chroot-filesystem none \
+ --compression gzip \
+ --debootstrap-options "--variant=minbase --include=apt-transport-https,gnupg" \
+ --distribution trixie \
+ --firmware-binary false \
+ --firmware-chroot false \
+ --gzip-options '-9 --rsyncable' \
+ --iso-publisher 'Rockchip: https://www.rock-chips.com' \
+ --iso-volume 'Rockchip Trixie $(date +%Y%m%d-%H:%M)' \
+ --linux-flavours none \
+ --linux-packages none \
+ --mode debian \
+ --security true \
+ --system normal \
+ --updates true
+
+echo "I: copy customization"
+test -d customization && cp -rf customization/* config/
+
+echo "I: done"

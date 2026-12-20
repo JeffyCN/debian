@@ -1,0 +1,38 @@
+From d0acd0a6c6ea48954dfd55cf3cb633e08771b15c Mon Sep 17 00:00:00 2001
+From: Caesar Wang <wxt@rock-chips.com>
+Date: Wed, 4 Nov 2026 06:33:27 +0000
+Subject: [PATCH 102/102] debian: libweston-14-0: declare the new
+ weston_compositor_reflow_outputs symbol
+
+Vendor changes to libweston export a new symbol,
+weston_compositor_reflow_outputs(), used to reflow the output layout.
+dpkg-gensymbols rejects the build because the symbol is missing from the
+symbols file:
+
+  dpkg-gensymbols: error: some new symbols appeared in the symbols file
+  + weston_compositor_reflow_outputs@Base 14.0.2-5
+  dh_makeshlibs: error: failing due to earlier errors
+
+Add the symbol in alphabetical order, versioned with the current package
+version, so that dh_makeshlibs passes again.
+
+Signed-off-by: Caesar Wang <wxt@rock-chips.com>
+---
+ debian/libweston-14-0.symbols | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/debian/libweston-14-0.symbols b/debian/libweston-14-0.symbols
+index 586ab6c8b..a85f2d3c5 100644
+--- a/debian/libweston-14-0.symbols
++++ b/debian/libweston-14-0.symbols
+@@ -129,6 +129,7 @@ libweston-14.so.0 libweston-14-0 #MINVER#
+  weston_compositor_pick_view@Base 12.0.0
+  weston_compositor_print_scene_graph@Base 12.0.0
+  weston_compositor_read_presentation_clock@Base 12.0.0
++ weston_compositor_reflow_outputs@Base 14.0.2-5
+  weston_compositor_schedule_repaint@Base 12.0.0
+  weston_compositor_set_default_pointer_grab@Base 12.0.0
+ #MISSING: 13.0.0# weston_compositor_set_presentation_clock@Base 12.0.0
+-- 
+2.34.1
+

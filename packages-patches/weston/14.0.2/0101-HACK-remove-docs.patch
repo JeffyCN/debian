@@ -1,0 +1,38 @@
+From 1f323f2db8b674437b609fd8d320bb0f5392df1b Mon Sep 17 00:00:00 2001
+From: Caesar Wang <wxt@rock-chips.com>
+Date: Sat, 24 Jan 2026 14:36:16 +0800
+Subject: [PATCH 101/102] HACK: remove docs
+
+Signed-off-by: Caesar Wang <wxt@rock-chips.com>
+---
+ debian/rules              | 4 ----
+ debian/weston-doc.install | 1 -
+ 2 files changed, 5 deletions(-)
+ delete mode 100644 debian/weston-doc.install
+
+diff --git a/debian/rules b/debian/rules
+index eddb7a485..bc79666ac 100755
+--- a/debian/rules
++++ b/debian/rules
+@@ -8,11 +8,7 @@ else
+ BACKEND_VNC=true
+ endif
+ 
+-ifeq (,$(filter weston-doc,$(shell dh_listpackages)))
+ CONFIGURE_FLAGS = -Ddoc=false
+-else
+-CONFIGURE_FLAGS = -Ddoc=true
+-endif
+ 
+ override_dh_auto_configure:
+ 	dh_auto_configure -- \
+diff --git a/debian/weston-doc.install b/debian/weston-doc.install
+deleted file mode 100644
+index 7276ecdef..000000000
+--- a/debian/weston-doc.install
++++ /dev/null
+@@ -1 +0,0 @@
+-usr/share/doc
+-- 
+2.34.1
+

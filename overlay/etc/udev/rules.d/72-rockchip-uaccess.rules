@@ -1,0 +1,4 @@
+# Grant the active local seat user access to Rockchip GPU and DMA heap devices.
+ACTION!="remove", SUBSYSTEM=="misc", KERNEL=="mali", TAG+="uaccess"
+ACTION!="remove", SUBSYSTEM=="misc", KERNEL=="mali[0-9]*", TAG+="uaccess"
+ACTION!="remove", SUBSYSTEM=="dma_heap", KERNEL=="system|system-uncached", TAG+="uaccess"

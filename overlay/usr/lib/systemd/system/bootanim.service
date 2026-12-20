@@ -1,0 +1,18 @@
+[Unit]
+Description=Boot time animation
+DefaultDependencies=no
+After=local-fs.target
+# Not every image ships the bootanim binary; skip cleanly when absent.
+ConditionPathExists=/usr/bin/bootanim
+
+[Service]
+ExecStart=/usr/bin/bootanim
+Type=forking
+# KillMode=none is deprecated; 'mixed' only SIGTERMs the daemon and with
+# SendSIGKILL=no it is never force-killed, so the animation keeps running
+# until 'bootanim stop' (e.g. from the weston first-app patch) stops it.
+KillMode=mixed
+SendSIGKILL=no
+
+[Install]
+WantedBy=graphical.target

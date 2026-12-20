@@ -1,0 +1,16 @@
+[Unit]
+Description=Weston Wayland compositor
+After=local-fs.target
+# weston and gdm are alternative display managers; the old S49weston script
+# used to stop gdm3 before starting weston.
+Conflicts=gdm.service
+
+[Service]
+Type=simple
+# Source /etc/profile to load the env from /etc/profile.d/weston.sh, same as
+# the old S49weston SysV script did.
+ExecStart=/bin/sh -c '. /etc/profile; /usr/bin/weston 2>&1 | tee /var/log/weston.log'
+ExecStop=-/usr/bin/killall weston
+
+[Install]
+WantedBy=multi-user.target

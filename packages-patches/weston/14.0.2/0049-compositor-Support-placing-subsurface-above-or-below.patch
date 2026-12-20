@@ -1,0 +1,48 @@
+From cae78a50cc7c3ce056c0be5d4c5f7a25d007377a Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 3 Nov 2021 17:52:51 +0800
+Subject: [PATCH 049/102] compositor: Support placing subsurface above or below
+ all siblings
+
+By passing itself as sibling in ::place_above or ::place_below.
+
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/compositor.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 24457f21f..5d47ea768 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -5854,7 +5854,12 @@ subsurface_place_above(struct wl_client *client,
+ 	if (!sub)
+ 		return;
+ 
+-	sibling = subsurface_sibling_check(sub, surface, "place_above");
++	if (surface == sub->surface)
++		sibling = container_of(sub->parent->subsurface_list.next,
++			struct weston_subsurface, parent_link);
++	else
++		sibling = subsurface_sibling_check(sub, surface, "place_above");
++
+ 	if (!sibling)
+ 		return;
+ 
+@@ -5879,7 +5884,12 @@ subsurface_place_below(struct wl_client *client,
+ 	if (!sub)
+ 		return;
+ 
+-	sibling = subsurface_sibling_check(sub, surface, "place_below");
++	if (surface == sub->surface)
++		sibling = container_of(sub->parent->subsurface_list.prev,
++			struct weston_subsurface, parent_link);
++	else
++		sibling = subsurface_sibling_check(sub, surface, "place_below");
++
+ 	if (!sibling)
+ 		return;
+ 
+-- 
+2.34.1
+

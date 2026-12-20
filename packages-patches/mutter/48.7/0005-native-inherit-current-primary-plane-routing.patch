@@ -1,0 +1,361 @@
+From c8eb38b91fedfd92d8e08d9915bc543d2986b302 Mon Sep 17 00:00:00 2001
+From: Weiye Chen <weiye.chen@rock-chips.com>
+Date: Fri, 30 Oct 2026 15:54:03 +0800
+Subject: [PATCH] native: inherit current plane routing during allocation
+
+Read current primary and cursor plane bindings in a synchronous KMS impl
+task before assigning a monitor configuration. Use one temporary snapshot
+per device for the allocation batch and release it on every exit path.
+
+Prefer a compatible plane already bound to the target CRTC, then an idle
+plane. Keep unknown or occupied planes out of fallback selection, preserve
+hardware capability masks and retain the existing connector routing.
+
+Keep ownership reads outside the commit paths without adding persistent
+plane state or platform-specific routing.
+
+Signed-off-by: Weiye Chen <weiye.chen@rock-chips.com>
+---
+ src/backends/native/meta-crtc-kms.c           | 20 +++++-
+ src/backends/native/meta-kms-device.c         | 70 +++++++++++++++++++
+ src/backends/native/meta-kms-device.h         | 10 +++
+ src/backends/native/meta-kms-impl-device.c    | 66 +++++++++++++++++
+ src/backends/native/meta-kms-impl-device.h    |  2 +
+ src/backends/native/meta-kms-plane.c          |  6 ++
+ src/backends/native/meta-kms-plane.h          |  2 +
+ .../native/meta-monitor-manager-native.c      | 30 ++++++++
+ 8 files changed, 204 insertions(+), 2 deletions(-)
+
+diff --git a/src/backends/native/meta-crtc-kms.c b/src/backends/native/meta-crtc-kms.c
+index 8f755c9..1b637c5 100644
+--- a/src/backends/native/meta-crtc-kms.c
++++ b/src/backends/native/meta-crtc-kms.c
+@@ -286,6 +286,7 @@ find_unassigned_plane (MetaCrtcKms      *crtc_kms,
+ {
+   MetaKmsCrtc *kms_crtc = meta_crtc_kms_get_kms_crtc (crtc_kms);
+   MetaKmsDevice *kms_device = meta_kms_crtc_get_device (kms_crtc);
++  MetaKmsPlane *idle_plane = NULL;
+   GList *l;
+ 
+   for (l = meta_kms_device_get_planes (kms_device); l; l = l->next)
+@@ -305,10 +306,25 @@ find_unassigned_plane (MetaCrtcKms      *crtc_kms,
+       if (is_plane_leased (kms_device, kms_plane))
+         continue;
+ 
+-      return kms_plane;
++      {
++        uint32_t current_crtc_id = 0;
++        gboolean is_known;
++
++        is_known = meta_kms_device_get_plane_snapshot_state (kms_device,
++                                                             kms_plane,
++                                                             &current_crtc_id);
++        if (!is_known)
++          continue;
++
++        if (current_crtc_id == meta_kms_crtc_get_id (kms_crtc))
++          return kms_plane;
++
++        if (current_crtc_id == 0 && !idle_plane)
++          idle_plane = kms_plane;
++      }
+     }
+ 
+-  return NULL;
++  return idle_plane;
+ }
+ 
+ static gboolean
+diff --git a/src/backends/native/meta-kms-device.c b/src/backends/native/meta-kms-device.c
+index 4dec048..516a44d 100644
+--- a/src/backends/native/meta-kms-device.c
++++ b/src/backends/native/meta-kms-device.c
+@@ -64,6 +64,8 @@ struct _MetaKmsDevice
+   GList *crtcs;
+   GList *connectors;
+   GList *planes;
++  /* Main-thread-only state for one configuration assignment batch. */
++  GHashTable *plane_snapshot;
+ 
+   MetaKmsDeviceCaps caps;
+ 
+@@ -200,6 +202,72 @@ meta_kms_device_get_planes (MetaKmsDevice *device)
+   return device->planes;
+ }
+ 
++static gpointer
++read_plane_snapshot_in_impl (MetaThreadImpl  *thread_impl,
++                             gpointer         user_data,
++                             GError         **error)
++{
++  MetaKmsDevice *device = user_data;
++
++  (void) thread_impl;
++  (void) error;
++
++  return meta_kms_impl_device_read_plane_snapshot (device->impl_device);
++}
++
++gboolean
++meta_kms_device_prepare_plane_snapshot (MetaKmsDevice *device)
++{
++  meta_assert_not_in_kms_impl (device->kms);
++
++  if (device->plane_snapshot)
++    return FALSE;
++
++  device->plane_snapshot =
++    meta_kms_run_impl_task_sync (device->kms,
++                                 read_plane_snapshot_in_impl,
++                                 device,
++                                 NULL);
++
++  return device->plane_snapshot != NULL;
++}
++
++gboolean
++meta_kms_device_get_plane_snapshot_state (MetaKmsDevice *device,
++                                          MetaKmsPlane  *plane,
++                                          uint32_t      *out_crtc_id)
++{
++  gpointer crtc_id;
++
++  meta_assert_not_in_kms_impl (device->kms);
++
++  if (out_crtc_id)
++    *out_crtc_id = 0;
++
++  if (!device->plane_snapshot)
++    return FALSE;
++
++  if (meta_kms_plane_is_fake (plane))
++    return TRUE;
++
++  if (!g_hash_table_lookup_extended (device->plane_snapshot, plane, NULL,
++                                     &crtc_id))
++    return FALSE;
++
++  if (out_crtc_id)
++    *out_crtc_id = GPOINTER_TO_UINT (crtc_id);
++
++  return TRUE;
++}
++
++void
++meta_kms_device_clear_plane_snapshot (MetaKmsDevice *device)
++{
++  meta_assert_not_in_kms_impl (device->kms);
++
++  g_clear_pointer (&device->plane_snapshot, g_hash_table_unref);
++}
++
+ static gboolean
+ has_plane_with_type_for (MetaKmsDevice    *device,
+                          MetaKmsCrtc      *crtc,
+@@ -808,6 +876,8 @@ meta_kms_device_finalize (GObject *object)
+ {
+   MetaKmsDevice *device = META_KMS_DEVICE (object);
+ 
++  g_clear_pointer (&device->plane_snapshot, g_hash_table_unref);
++
+   g_free (device->path);
+   g_free (device->driver_name);
+   g_free (device->driver_description);
+diff --git a/src/backends/native/meta-kms-device.h b/src/backends/native/meta-kms-device.h
+index 6dfa5a7..08f4894 100644
+--- a/src/backends/native/meta-kms-device.h
++++ b/src/backends/native/meta-kms-device.h
+@@ -60,6 +60,16 @@ GList * meta_kms_device_get_crtcs (MetaKmsDevice *device);
+ META_EXPORT_TEST
+ GList * meta_kms_device_get_planes (MetaKmsDevice *device);
+ 
++gboolean meta_kms_device_prepare_plane_snapshot (MetaKmsDevice *device);
++
++/* Returns FALSE for unknown state; a known plane with crtc_id 0 is idle. */
++gboolean
++meta_kms_device_get_plane_snapshot_state (MetaKmsDevice *device,
++                                          MetaKmsPlane  *plane,
++                                          uint32_t      *out_crtc_id);
++
++void meta_kms_device_clear_plane_snapshot (MetaKmsDevice *device);
++
+ gboolean meta_kms_device_has_cursor_plane_for (MetaKmsDevice*device,
+                                                MetaKmsCrtc  *crtc);
+ 
+diff --git a/src/backends/native/meta-kms-impl-device.c b/src/backends/native/meta-kms-impl-device.c
+index def8e9d..529fd1a 100644
+--- a/src/backends/native/meta-kms-impl-device.c
++++ b/src/backends/native/meta-kms-impl-device.c
+@@ -332,6 +332,72 @@ ensure_device_file (MetaKmsImplDevice  *impl_device,
+   return TRUE;
+ }
+ 
++GHashTable *
++meta_kms_impl_device_read_plane_snapshot (MetaKmsImplDevice *impl_device)
++{
++  MetaKmsImplDevicePrivate *priv =
++    meta_kms_impl_device_get_instance_private (impl_device);
++  g_autoptr (GError) error = NULL;
++  GHashTable *snapshot;
++  GList *l;
++  int fd;
++
++  meta_assert_in_kms_impl (meta_kms_impl_get_kms (priv->impl));
++  meta_assert_is_waiting_for_kms_impl_task (
++    meta_kms_impl_get_kms (priv->impl));
++
++  snapshot = g_hash_table_new_full (g_direct_hash,
++                                    g_direct_equal,
++                                    g_object_unref,
++                                    NULL);
++
++  if (!ensure_device_file (impl_device, &error))
++    {
++      g_warning ("Failed to open '%s' for plane state readback: %s",
++                 priv->path,
++                 error ? error->message : "unknown error");
++      return snapshot;
++    }
++
++  meta_kms_impl_device_hold_fd (impl_device);
++  fd = meta_kms_impl_device_get_fd (impl_device);
++
++  for (l = priv->planes; l; l = l->next)
++    {
++      MetaKmsPlane *plane = l->data;
++      drmModePlane *drm_plane;
++      uint32_t crtc_id;
++      MetaKmsPlaneType plane_type = meta_kms_plane_get_plane_type (plane);
++
++      if ((plane_type != META_KMS_PLANE_TYPE_PRIMARY &&
++           plane_type != META_KMS_PLANE_TYPE_CURSOR) ||
++          meta_kms_plane_is_fake (plane))
++        continue;
++
++      drm_plane = drmModeGetPlane (fd, meta_kms_plane_get_id (plane));
++      if (!drm_plane)
++        continue;
++
++      if (drm_plane->crtc_id == 0 && drm_plane->fb_id == 0)
++        crtc_id = 0;
++      else if (drm_plane->crtc_id != 0 && drm_plane->fb_id != 0)
++        crtc_id = drm_plane->crtc_id;
++      else
++        {
++          drmModeFreePlane (drm_plane);
++          continue;
++        }
++
++      g_hash_table_insert (snapshot, g_object_ref (plane),
++                           GUINT_TO_POINTER (crtc_id));
++      drmModeFreePlane (drm_plane);
++    }
++
++  meta_kms_impl_device_unhold_fd (impl_device);
++
++  return snapshot;
++}
++
+ gboolean
+ meta_kms_impl_device_lease_objects (MetaKmsImplDevice  *impl_device,
+                                     GList              *connectors,
+diff --git a/src/backends/native/meta-kms-impl-device.h b/src/backends/native/meta-kms-impl-device.h
+index 22396db..a27e04d 100644
+--- a/src/backends/native/meta-kms-impl-device.h
++++ b/src/backends/native/meta-kms-impl-device.h
+@@ -120,6 +120,8 @@ GList * meta_kms_impl_device_peek_crtcs (MetaKmsImplDevice *impl_device);
+ 
+ GList * meta_kms_impl_device_peek_planes (MetaKmsImplDevice *impl_device);
+ 
++GHashTable * meta_kms_impl_device_read_plane_snapshot (MetaKmsImplDevice *impl_device);
++
+ gboolean meta_kms_impl_device_has_cursor_plane_for (MetaKmsImplDevice *impl_device,
+                                                     MetaKmsCrtc       *crtc);
+ 
+diff --git a/src/backends/native/meta-kms-plane.c b/src/backends/native/meta-kms-plane.c
+index d8eef0a..56432d1 100644
+--- a/src/backends/native/meta-kms-plane.c
++++ b/src/backends/native/meta-kms-plane.c
+@@ -91,6 +91,12 @@ meta_kms_plane_get_id (MetaKmsPlane *plane)
+   return plane->id;
+ }
+ 
++gboolean
++meta_kms_plane_is_fake (MetaKmsPlane *plane)
++{
++  return plane->is_fake;
++}
++
+ MetaKmsPlaneType
+ meta_kms_plane_get_plane_type (MetaKmsPlane *plane)
+ {
+diff --git a/src/backends/native/meta-kms-plane.h b/src/backends/native/meta-kms-plane.h
+index adcabfc..a39e3b5 100644
+--- a/src/backends/native/meta-kms-plane.h
++++ b/src/backends/native/meta-kms-plane.h
+@@ -65,6 +65,8 @@ MetaKmsDevice * meta_kms_plane_get_device (MetaKmsPlane *plane);
+ META_EXPORT_TEST
+ uint32_t meta_kms_plane_get_id (MetaKmsPlane *plane);
+ 
++gboolean meta_kms_plane_is_fake (MetaKmsPlane *plane);
++
+ META_EXPORT_TEST
+ MetaKmsPlaneType meta_kms_plane_get_plane_type (MetaKmsPlane *plane);
+ 
+diff --git a/src/backends/native/meta-monitor-manager-native.c b/src/backends/native/meta-monitor-manager-native.c
+index b6c6ce4..e5b8f01 100644
+--- a/src/backends/native/meta-monitor-manager-native.c
++++ b/src/backends/native/meta-monitor-manager-native.c
+@@ -259,6 +259,7 @@ meta_monitor_manager_native_apply_monitors_config (MetaMonitorManager        *ma
+ {
+   GPtrArray *crtc_assignments;
+   GPtrArray *output_assignments;
++  g_autoptr (GPtrArray) plane_snapshot_devices = NULL;
+ 
+   if (!config)
+     {
+@@ -278,12 +279,41 @@ meta_monitor_manager_native_apply_monitors_config (MetaMonitorManager        *ma
+       return TRUE;
+     }
+ 
++  plane_snapshot_devices =
++    g_ptr_array_new_with_free_func ((GDestroyNotify)
++                                    meta_kms_device_clear_plane_snapshot);
++  for (GList *l = meta_backend_get_gpus (
++         meta_monitor_manager_get_backend (manager)); l; l = l->next)
++    {
++      MetaGpu *gpu = l->data;
++      MetaKmsDevice *device;
++
++      if (!META_IS_GPU_KMS (gpu))
++        continue;
++
++      device = meta_gpu_kms_get_kms_device (META_GPU_KMS (gpu));
++      if (g_ptr_array_find (plane_snapshot_devices, device, NULL))
++        continue;
++
++      if (!meta_kms_device_prepare_plane_snapshot (device))
++        {
++          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                       "Failed to prepare KMS plane snapshot for %s",
++                       meta_kms_device_get_path (device));
++          return FALSE;
++        }
++
++      g_ptr_array_add (plane_snapshot_devices, device);
++    }
++
+   if (!meta_monitor_config_manager_assign (manager, config,
+                                            &crtc_assignments,
+                                            &output_assignments,
+                                            error))
+     return FALSE;
+ 
++  g_clear_pointer (&plane_snapshot_devices, g_ptr_array_unref);
++
+   if (method == META_MONITORS_CONFIG_METHOD_VERIFY)
+     {
+       g_ptr_array_free (crtc_assignments, TRUE);
+-- 
+2.34.1
+

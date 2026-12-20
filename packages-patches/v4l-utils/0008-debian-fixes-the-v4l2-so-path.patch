@@ -1,0 +1,23 @@
+From 6b6868f7dd22b663ecb0279ee0476c2f054ea283 Mon Sep 17 00:00:00 2001
+From: Caesar Wang <wxt@rock-chips.com>
+Date: Sat, 24 Jan 2026 10:54:55 +0800
+Subject: [PATCH 8/8] debian: fixes the v4l2 so path
+
+Signed-off-by: Caesar Wang <wxt@rock-chips.com>
+---
+ debian/libv4l-0t64.install | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/debian/libv4l-0t64.install b/debian/libv4l-0t64.install
+index 615afe4c..a0554f31 100644
+--- a/debian/libv4l-0t64.install
++++ b/debian/libv4l-0t64.install
+@@ -1,4 +1,4 @@
+ usr/lib/*/libv4l1.so.*
+ usr/lib/*/libv4l2.so.*
+ usr/lib/*/libv4l/*.so
+-usr/lib/*/libv4l/plugins/*.so
++usr/lib/*/libv4l/plugins/*
+-- 
+2.34.1
+

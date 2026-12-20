@@ -1,0 +1,119 @@
+From 1ad7eb42ade9cb183db32cc266252159649f495d Mon Sep 17 00:00:00 2001
+From: Caesar Wang <wxt@rock-chips.com>
+Date: Wed, 4 Nov 2026 02:55:23 +0000
+Subject: [PATCH 3/3] pipeline: custom: fix build and clean up the custom
+ pipeline handler
+
+Update the custom pipeline handler to build against the current libcamera
+API and tidy up a few issues along the way:
+
+- Hold the matched MediaDevice in CustomCameraData so it stays alive for
+  the lifetime of the camera. getEntity() only inspects the media entities
+  and now takes a plain MediaDevice pointer.
+- Rename imageBufferReady() to bufferReady() for consistency.
+- Skip the R8 grayscale format when populating the format map so it is not
+  selected as the default fourcc (cheese/gstreamer cannot handle it).
+- Drop the unused sensorConfig check in validate().
+- Set the sensor timestamp through Request's private metadata.
+
+Signed-off-by: Caesar Wang <wxt@rock-chips.com>
+---
+ src/libcamera/pipeline/custom/custom.cpp | 29 +++++++++++++-----------
+ 1 file changed, 16 insertions(+), 13 deletions(-)
+
+diff --git a/src/libcamera/pipeline/custom/custom.cpp b/src/libcamera/pipeline/custom/custom.cpp
+index 783a850..0b90689 100644
+--- a/src/libcamera/pipeline/custom/custom.cpp
++++ b/src/libcamera/pipeline/custom/custom.cpp
+@@ -48,10 +48,11 @@ public:
+ 	{
+ 	}
+ 
+-	MediaEntity *getEntity(std::shared_ptr<MediaDevice> media);
++	MediaEntity *getEntity(MediaDevice *media);
+ 	int init(std::shared_ptr<MediaDevice> media);
+-	void imageBufferReady(FrameBuffer *buffer);
++	void bufferReady(FrameBuffer *buffer);
+ 
++	std::shared_ptr<MediaDevice> media_;
+ 	std::unique_ptr<V4L2VideoDevice> video_;
+ 	Stream stream_;
+ 	std::map<PixelFormat, std::vector<SizeRange>> formats_;
+@@ -109,9 +110,6 @@ CameraConfiguration::Status CustomCameraConfiguration::validate()
+ 	if (config_.empty())
+ 		return Invalid;
+ 
+-	if (sensorConfig)
+-		return Invalid;
+-
+ 	if (orientation != Orientation::Rotate0) {
+ 		orientation = Orientation::Rotate0;
+ 		status = Adjusted;
+@@ -341,7 +339,7 @@ bool PipelineHandlerCustom::match(DeviceEnumerator *enumerator)
+ 	return found;
+ }
+ 
+-MediaEntity *CustomCameraData::getEntity(std::shared_ptr<MediaDevice> media)
++MediaEntity *CustomCameraData::getEntity(MediaDevice *media)
+ {
+ 	const std::vector<MediaEntity *> &entities = media->entities();
+ 
+@@ -365,10 +363,10 @@ MediaEntity *CustomCameraData::getEntity(std::shared_ptr<MediaDevice> media)
+ 
+ int CustomCameraData::init(std::shared_ptr<MediaDevice> media)
+ {
+-	int ret;
++	media_ = media;
+ 
+ 	/* Locate and initialise the camera data with the default video node. */
+-	MediaEntity *entity = getEntity(media);
++	MediaEntity *entity = getEntity(media.get());
+ 	if (!entity) {
+ 		LOG(Custom, Error) << "Could not find default video device";
+ 		return -ENODEV;
+@@ -376,11 +374,11 @@ int CustomCameraData::init(std::shared_ptr<MediaDevice> media)
+ 
+ 	/* Create and open the video device. */
+ 	video_ = std::make_unique<V4L2VideoDevice>(entity);
+-	ret = video_->open();
++	int ret = video_->open();
+ 	if (ret)
+ 		return ret;
+ 
+-	video_->bufferReady.connect(this, &CustomCameraData::imageBufferReady);
++	video_->bufferReady.connect(this, &CustomCameraData::bufferReady);
+ 
+ 	/*
+ 	 * Populate the map of supported formats, and infer the camera sensor
+@@ -392,6 +390,11 @@ int CustomCameraData::init(std::shared_ptr<MediaDevice> media)
+ 		if (!pixelFormat.isValid())
+ 			continue;
+ 
++		/* Skip grayscale — cheese/gst downstream can't handle it and
++		 * std::map ordering would make it the default fourcc. */
++		if (pixelFormat == formats::R8)
++			continue;
++
+ 		formats_[pixelFormat] = format.second;
+ 
+ 		const std::vector<SizeRange> &sizeRanges = format.second;
+@@ -416,13 +419,13 @@ int CustomCameraData::init(std::shared_ptr<MediaDevice> media)
+ 	return 0;
+ }
+ 
+-void CustomCameraData::imageBufferReady(FrameBuffer *buffer)
++void CustomCameraData::bufferReady(FrameBuffer *buffer)
+ {
+ 	Request *request = buffer->request();
+ 
+-	/* \todo Use the custom metadata to calculate a more precise timestamp */
++	/* \todo Use the Custom metadata to calculate a more precise timestamp */
+ 	request->_d()->metadata().set(controls::SensorTimestamp,
+-				      buffer->metadata().timestamp);
++				     buffer->metadata().timestamp);
+ 
+ 	pipe()->completeBuffer(request, buffer);
+ 	pipe()->completeRequest(request);
+-- 
+2.34.1
+

@@ -1,0 +1,25 @@
+#!/bin/sh -e
+#
+# frecon screen autologin (in sync with step 3 of debian/mk-rootfs-trixie.sh)
+#
+# frecon.service starts "/sbin/getty - 9600 xterm" directly instead of the
+# getty@ / serial-getty@ units, so the getty@.service.d autologin drop-in
+# cannot cover it -- replace /sbin/getty with a wrapper that forwards to
+# agetty --autologin. The original symlink is kept as getty.real; to roll
+# back:
+#   rm /sbin/getty && mv /sbin/getty.real /sbin/getty
+
+echo "I: install frecon autologin getty wrapper"
+
+if [ ! -e /sbin/getty.real ]; then
+    mv /sbin/getty /sbin/getty.real
+fi
+# If a later apt upgrade of util-linux restored /sbin/getty to a symlink to
+# agetty, writing through it would clobber the agetty binary itself, so
+# drop any stale getty first.
+rm -f /sbin/getty
+cat > /sbin/getty <<'GETTYEOF'
+#!/bin/sh
+exec /sbin/agetty --autologin rockchip "$@"
+GETTYEOF
+chmod 0755 /sbin/getty
