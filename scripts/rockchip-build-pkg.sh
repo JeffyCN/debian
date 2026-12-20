@@ -128,10 +128,24 @@ ensure_chroot() {
 			cmake meson ninja-build pkg-config git ca-certificates
 		cleanup_mounts
 	fi
-	# Rockchip development headers from the fetched assets (installed once)
+	# Rockchip development headers from the fetched assets (installed once).
+	# Curated to the app-build stacks (mpp/rga/libmali/libdrm/wayland/
+	# gstreamer) per the Slim Path A+ ruling; whole groups are passed so
+	# the exact-version runtime siblings satisfy the -dev dependencies.
+	# The per-chip libmali debs conflict with each other: pick one.
 	if [ ! -e "$CHROOT/.rockchip-dev-installed" ]; then
-		local devlist
-		devlist=$(cd "$CHROOT" && ls packages/$ARCH/*/*-dev*.deb packages/$ARCH/*/*gir*.deb packages/$ARCH/libmali/*.deb 2>/dev/null | sed 's#^#/#' || true)
+		local dev_groups="mpp rga2 libdrm libdrm-cursor wayland gstreamer gst-plugins-base1.0 libv4l gst-rkmpp"
+		local devlist=""
+		local g pat
+		for g in $dev_groups; do
+			pat="packages/$ARCH/$g/*.deb"
+			devlist="$devlist $(cd "$CHROOT" && ls $pat 2>/dev/null | sed 's#^#/#' || true)"
+		done
+		local mali
+		mali=$(cd "$CHROOT" && ls packages/$ARCH/libmali/*g610*.deb 2>/dev/null | head -1 || true)
+		[ -n "$mali" ] || mali=$(cd "$CHROOT" && ls packages/$ARCH/libmali/*.deb 2>/dev/null | head -1 || true)
+		[ -n "$mali" ] && devlist="$devlist /$mali"
+		devlist=$(echo "$devlist" | tr ' ' '\n' | sed '/^$/d')
 		if [ -n "$devlist" ]; then
 			echo "[build-pkg] installing Rockchip -dev packages ($(echo "$devlist" | wc -l) debs)"
 			write_dns
