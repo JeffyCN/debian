@@ -28,10 +28,14 @@
 set -euo pipefail
 
 ARCH="${ARCH:-arm64}"
-QEMU="/usr/bin/qemu-$ARCH-static"
+case "$ARCH" in
+	arm|arm32|armhf) QARCH=arm ;;
+	*) QARCH=aarch64 ;;
+esac
+QEMU="/usr/bin/qemu-$QARCH-static"
 [ -x "$QEMU" ] || { echo "ERROR: $QEMU not found (apt-get install qemu-user-static)" >&2; exit 1; }
-if [ ! -e "/proc/sys/fs/binfmt_misc/qemu-$ARCH" ]; then
-	echo "ERROR: binfmt entry for $ARCH missing (restart binfmt-support or reboot)" >&2
+if [ ! -e "/proc/sys/fs/binfmt_misc/qemu-$QARCH" ]; then
+	echo "ERROR: binfmt entry for $QARCH missing (restart binfmt-support or reboot)" >&2
 	exit 1
 fi
 
