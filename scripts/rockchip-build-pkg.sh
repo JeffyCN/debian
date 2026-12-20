@@ -150,6 +150,7 @@ ensure_chroot() {
 			echo "[build-pkg] installing Rockchip -dev packages ($(echo "$devlist" | wc -l) debs)"
 			write_dns
 			mount_chroot
+			sudo chroot "$CHROOT" apt-get update -qq
 			sudo chroot "$CHROOT" env DEBIAN_FRONTEND=noninteractive \
 				apt-get install -y $devlist
 			cleanup_mounts
