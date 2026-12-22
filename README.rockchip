@@ -98,7 +98,7 @@ vendor stack.
 | level | packages | binary asset | rootfs install |
 | --- | --- | --- | --- |
 | A-mod (Debian source + Rockchip patches, patches in `packages-patches/`) | weston, mutter, wayland, libdrm, v4l-utils, gstreamer1.0 + base/good/bad suites, cheese, libcamera, chromium | release assets | local `.deb` |
-| B-vendor (public vendor source, source locks in `packages-patches/*/SOURCE.lock`) | mpp, librga2, gst-rkmpp, libv4l-rkmpp, libdrm-cursor, libmali | release assets | local `.deb` |
+| B-vendor (vendor source, per-package origin in `packages-patches/*/SOURCE.lock`; libdrm-cursor is asset-only: `ORIGIN_TYPE=internal`, upstream 404, no `SOURCE_URL`, rebuild refused by `scripts/rockchip-build-pkg.sh`) | mpp, librga2, gst-rkmpp, libv4l-rkmpp, libdrm-cursor, libmali | release assets | local `.deb` |
 | upstream unmodified | glmark2 (verified unmodified Debian packaging; changelog/debian-only, no Rockchip patch), all remaining desktop packages | none | `apt-get install` from trixie / trixie-backports |
 | C-grade closed source (rkaiq, rkisp, rknpu2, rknpu3, NPU firmware `overlay-firmware`) | vendor binaries | NOT distributed | skipped with `ROCKCHIP_SDK_EXTRAS=0` (default); full-SDK users set `EXTRAS=1` and provide `packages/` locally |
 
