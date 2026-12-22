@@ -1,8 +1,37 @@
 #!/bin/bash -e
 
+# Privilege helper: supports rootless unshare mode (--mode unshare or
+# ROCKCHIP_ROOTFS_MODE=unshare), native root, and default sudo.
+REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
+if [ "${1:-}" = "--mode" ] && [ -n "${2:-}" ]; then
+	ROCKCHIP_ROOTFS_MODE="$2"
+	shift 2
+fi
+ROCKCHIP_ROOTFS_MODE="${ROCKCHIP_ROOTFS_MODE:-auto}"
+export ROCKCHIP_ROOTFS_MODE
+if [ "$ROCKCHIP_ROOTFS_MODE" = "auto" ] && [ "$(id -u)" -ne 0 ] && [ ! -t 0 ]; then
+	if ! sudo -n true >/dev/null 2>&1 && command -v newuidmap >/dev/null 2>&1 && \
+	   grep -q "^$(id -un):" /etc/subuid 2>/dev/null; then
+		ROCKCHIP_ROOTFS_MODE="unshare"
+		export ROCKCHIP_ROOTFS_MODE
+	fi
+fi
+if [ "$ROCKCHIP_ROOTFS_MODE" = "unshare" ]; then
+	export PATH="$REPO_ROOT/tools:$PATH"
+	if [ "$(id -u)" -ne 0 ]; then
+		exec unshare -Ur -m -- "$0" "$@"
+	fi
+	SUDO=()
+elif [ "$(id -u)" -eq 0 ]; then
+	SUDO=()
+else
+	SUDO=(sudo)
+fi
+
+
 # Directory contains the target rootfs
 TARGET_ROOTFS_DIR="binary"
-sudo rm -rf "$TARGET_ROOTFS_DIR"
+"${SUDO[@]}" rm -rf "$TARGET_ROOTFS_DIR"
 
 case "${ARCH:-$1}" in
 	arm|arm32|armhf)
@@ -34,44 +63,63 @@ if [ ! -e rockchip-debian-trixie-*.tar.gz ]; then
 	exit -1
 fi
 
+BASE_TAR="$(ls rockchip-debian-trixie-*.tar.gz 2>/dev/null | head -n 1 || true)"
+FIRST_ENTRY="$( [ -n "$BASE_TAR" ] && [ -s "$BASE_TAR" ] && (tar -tzf "$BASE_TAR" 2>/dev/null || true) | head -n 1 || true )"
+if [ -z "$BASE_TAR" ] || [ -z "$FIRST_ENTRY" ]; then
+	echo "ERROR: invalid or empty base tarball: ${BASE_TAR:-none}" >&2
+	exit 1
+fi
 echo -e "\033[36m Extract image \033[0m"
-sudo tar -xpf rockchip-debian-trixie-*.tar.gz
+TAR_EXTRA_ARGS=()
+if [ "$ROCKCHIP_ROOTFS_MODE" = "unshare" ]; then
+	TAR_EXTRA_ARGS+=(--exclude='./dev/*' --exclude='dev/*' --exclude='./binary/dev/*' --exclude='binary/dev/*')
+fi
+case "$FIRST_ENTRY" in
+	binary/*|./binary/*)
+		"${SUDO[@]}" tar "${TAR_EXTRA_ARGS[@]}" -xpf "$BASE_TAR"
+		;;
+	*)
+		"${SUDO[@]}" mkdir -p "$TARGET_ROOTFS_DIR"
+		"${SUDO[@]}" tar "${TAR_EXTRA_ARGS[@]}" -xpf "$BASE_TAR" -C "$TARGET_ROOTFS_DIR"
+		;;
+esac
+"${SUDO[@]}" mkdir -p "$TARGET_ROOTFS_DIR/dev" "$TARGET_ROOTFS_DIR/dev/pts" "$TARGET_ROOTFS_DIR/proc" "$TARGET_ROOTFS_DIR/sys" "$TARGET_ROOTFS_DIR/tmp"
 
 # packages folder: packages-local/$ARCH/<group> overrides packages/$ARCH/<group>
 if [ ! -d packages/$ARCH ]; then
 	echo "ERROR: packages/$ARCH not found. Run ./scripts/rockchip-fetch-external.sh first" >&2
 	exit 1
 fi
-sudo mkdir -p $TARGET_ROOTFS_DIR/packages
+"${SUDO[@]}" mkdir -p $TARGET_ROOTFS_DIR/packages
 for group_dir in packages/$ARCH/*/; do
 	group=$(basename "$group_dir")
 	if ls packages-local/$ARCH/$group/*.deb >/dev/null 2>&1; then
 		echo -e "\033[35m[LOCAL-OVERRIDE] packages-local/$ARCH/$group overrides packages/$ARCH/$group\033[0m"
-		sudo mkdir -p $TARGET_ROOTFS_DIR/packages/$group
-		sudo cp -rpf packages-local/$ARCH/$group/*.deb $TARGET_ROOTFS_DIR/packages/$group/
+		"${SUDO[@]}" mkdir -p $TARGET_ROOTFS_DIR/packages/$group
+		"${SUDO[@]}" cp -rpf packages-local/$ARCH/$group/*.deb $TARGET_ROOTFS_DIR/packages/$group/
 	else
-		sudo cp -rpf "$group_dir" $TARGET_ROOTFS_DIR/packages/
+		"${SUDO[@]}" cp -rpf "$group_dir" $TARGET_ROOTFS_DIR/packages/
 	fi
 done
 
 # User-built packages produced by scripts/rockchip-build-pkg.sh --app
 if ls packages-local/$ARCH/custom/*.deb >/dev/null 2>&1; then
-	sudo mkdir -p $TARGET_ROOTFS_DIR/packages/custom
-	sudo cp -rpf packages-local/$ARCH/custom/*.deb $TARGET_ROOTFS_DIR/packages/custom/
+	"${SUDO[@]}" mkdir -p $TARGET_ROOTFS_DIR/packages/custom
+	"${SUDO[@]}" cp -rpf packages-local/$ARCH/custom/*.deb $TARGET_ROOTFS_DIR/packages/custom/
 fi
 
 # overlay folder
-sudo cp -rpf overlay/* $TARGET_ROOTFS_DIR/
+"${SUDO[@]}" cp -rpf overlay/* $TARGET_ROOTFS_DIR/
 
 # overlay-firmware folder (closed-source NPU/firmware stack, EXTRAS-gated)
 if [ "$EXTRAS" == "1" ] && [ -d overlay-firmware ]; then
-	sudo cp -rpf overlay-firmware/* $TARGET_ROOTFS_DIR/
+	"${SUDO[@]}" cp -rpf overlay-firmware/* $TARGET_ROOTFS_DIR/
 fi
 
 # overlay-debug folder
 # adb, video, camera  test file
 if [ "$VERSION" == "debug" ] && [ -d overlay-debug ]; then
-	sudo cp -rpf overlay-debug/* $TARGET_ROOTFS_DIR/
+	"${SUDO[@]}" cp -rpf overlay-debug/* $TARGET_ROOTFS_DIR/
 fi
 
 echo -e "\033[36m Change root.....................\033[0m"
@@ -80,24 +128,36 @@ ID=$(stat --format %u $TARGET_ROOTFS_DIR)
 
 # Mount pseudo-filesystems required by dpkg postinst scripts (e.g. py3compile needs /dev/pts)
 cleanup_mounts() {
-    sudo umount $TARGET_ROOTFS_DIR/dev/pts 2>/dev/null || true
-    sudo umount $TARGET_ROOTFS_DIR/dev     2>/dev/null || true
-    sudo umount $TARGET_ROOTFS_DIR/sys     2>/dev/null || true
-    sudo umount $TARGET_ROOTFS_DIR/proc    2>/dev/null || true
+    if [ "$ROCKCHIP_ROOTFS_MODE" = "unshare" ]; then
+        "${SUDO[@]}" umount -l $TARGET_ROOTFS_DIR/dev  2>/dev/null || true
+        "${SUDO[@]}" umount -l $TARGET_ROOTFS_DIR/sys  2>/dev/null || true
+        "${SUDO[@]}" umount -l $TARGET_ROOTFS_DIR/proc 2>/dev/null || true
+    else
+        "${SUDO[@]}" umount $TARGET_ROOTFS_DIR/dev/pts 2>/dev/null || true
+        "${SUDO[@]}" umount $TARGET_ROOTFS_DIR/dev     2>/dev/null || true
+        "${SUDO[@]}" umount $TARGET_ROOTFS_DIR/sys     2>/dev/null || true
+        "${SUDO[@]}" umount $TARGET_ROOTFS_DIR/proc    2>/dev/null || true
+    fi
 }
 trap cleanup_mounts EXIT
 
-sudo mount --bind /proc   $TARGET_ROOTFS_DIR/proc
-sudo mount --bind /sys    $TARGET_ROOTFS_DIR/sys
-sudo mount --bind /dev    $TARGET_ROOTFS_DIR/dev
-sudo mount -t devpts devpts $TARGET_ROOTFS_DIR/dev/pts -o gid=5,mode=620
+if [ "$ROCKCHIP_ROOTFS_MODE" = "unshare" ]; then
+    "${SUDO[@]}" mount --rbind /proc $TARGET_ROOTFS_DIR/proc
+    "${SUDO[@]}" mount --rbind /sys  $TARGET_ROOTFS_DIR/sys
+    "${SUDO[@]}" mount --rbind /dev  $TARGET_ROOTFS_DIR/dev
+else
+    "${SUDO[@]}" mount --bind /proc   $TARGET_ROOTFS_DIR/proc
+    "${SUDO[@]}" mount --bind /sys    $TARGET_ROOTFS_DIR/sys
+    "${SUDO[@]}" mount --bind /dev    $TARGET_ROOTFS_DIR/dev
+    "${SUDO[@]}" mount -t devpts devpts $TARGET_ROOTFS_DIR/dev/pts -o gid=5,mode=620
+fi
 
 # Pass host ID into chroot via temp file (quoted heredoc prevents host expansion)
 # Write host terminal size into chroot so prompt/output line up correctly
-sudo sh -c "echo $ID $(tput cols 2>/dev/null || echo 80) $(tput lines 2>/dev/null || echo 24) > $TARGET_ROOTFS_DIR/tmp/.build_id"
+"${SUDO[@]}" sh -c "echo $ID $(tput cols 2>/dev/null || echo 80) $(tput lines 2>/dev/null || echo 24) > $TARGET_ROOTFS_DIR/tmp/.build_id"
 
 # Pass build parameters into the chroot (DNS servers, mirror, snapshot, switches)
-sudo sh -c "cat > $TARGET_ROOTFS_DIR/tmp/.build_env <<BUILDENVEOF
+"${SUDO[@]}" sh -c "cat > $TARGET_ROOTFS_DIR/tmp/.build_env <<BUILDENVEOF
 ROOTFS_DNS_SERVERS=\"${ROOTFS_DNS_SERVERS:-8.8.8.8 127.0.0.53 114.114.114.114}\"
 DEBIAN_MIRROR=\"${DEBIAN_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/debian}\"
 DEBIAN_SECURITY_MIRROR=\"${DEBIAN_SECURITY_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/debian-security}\"
@@ -106,7 +166,7 @@ ROCKCHIP_SDK_EXTRAS=$EXTRAS
 WITH_CHROMIUM=$WITH_CHROMIUM
 BUILDENVEOF"
 
-cat << 'CHEOF' | sudo chroot "$TARGET_ROOTFS_DIR" /bin/bash --norc --noprofile
+cat << 'CHEOF' | "${SUDO[@]}" chroot "$TARGET_ROOTFS_DIR" /bin/bash --norc --noprofile
 
 set -e
 
@@ -271,7 +331,12 @@ echo -e "\033[32m    [OK] Serial console will auto-login as root\033[0m"
 step "Install power management tools"
 
 pkg_install "Power management" pm-utils triggerhappy bsdmainutils
-sed -i "s/#HandlePowerKey=.*/HandlePowerKey=ignore/" /etc/systemd/logind.conf
+if [ -f /etc/systemd/logind.conf ]; then
+	sed -i "s/#HandlePowerKey=.*/HandlePowerKey=ignore/" /etc/systemd/logind.conf
+else
+	mkdir -p /etc/systemd/logind.conf.d
+	printf '[Login]\nHandlePowerKey=ignore\n' > /etc/systemd/logind.conf.d/rockchip.conf
+fi
 
 # ============================================================
 #  Step 5: System services
