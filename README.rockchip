@@ -3,7 +3,9 @@
 Public, standalone rootfs SDK for Rockchip platforms, built from vanilla
 Debian `trixie` plus this repository's Rockchip customization layer.
 
-The git repository is 100% pure text (< 5 MB). All prebuilt Rockchip
+The git repository tracks no package/ELF artifacts; besides text it
+carries only 14 lightweight UI resources (~82.7 KB: icons, a wallpaper
+and one dconf database) and stays under 5 MB. All prebuilt Rockchip
 custom `.deb` packages are distributed as GitHub Release assets and are
 fetched with a dual SHA256 lock. Every custom package can also be rebuilt
 from source, and user applications can be built and packaged for the
@@ -180,7 +182,8 @@ zero internal/intranet residue in tracked files.
 
 ## License notes
 
-This repository carries text only: scripts, live-build configuration,
+This repository carries text only, plus the 14 lightweight UI resources
+(~82.7 KB, see the Introduction): scripts, live-build configuration,
 rootfs overlay configuration, packaging patches and source locks.
 The distributed prebuilt packages carry their own licenses inside each
 `.deb` (`/usr/share/doc/<pkg>/copyright`).
