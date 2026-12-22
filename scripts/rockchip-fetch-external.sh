@@ -90,10 +90,29 @@ for comp in $COMPONENTS; do
 done
 
 # ---- repo-level manifest verification (union of all assets) ----
-if [ -f packages/PACKAGES-MANIFEST.sha256 ]; then
-	( cd packages && sha256sum -c PACKAGES-MANIFEST.sha256 --quiet )
-	echo "[fetch] repo manifest OK ($(grep -c . packages/PACKAGES-MANIFEST.sha256) files total)"
+REPO_MANIFEST="$(pwd)/packages/PACKAGES-MANIFEST.sha256"
+if [ ! -s "$REPO_MANIFEST" ]; then
+	echo "[fetch] FATAL: missing or empty $REPO_MANIFEST" >&2
+	exit 1
 fi
+EXTRAS="${ROCKCHIP_SDK_EXTRAS:-0}"
+filtered_manifest="$(mktemp)"
+trap 'rm -f "$filtered_manifest"' EXIT
+awk -v comps=" $COMPONENTS " -v extras="$EXTRAS" '
+	/^[[:space:]]*$/ { next }
+	$2 ~ /(^|\/)chromium\// && comps !~ / chromium / { next }
+	extras == "0" && $2 ~ /(^|\/)(rkaiq|rkisp|rknpu2|rknpu3)\// { next }
+	{ print }
+' "$REPO_MANIFEST" > "$filtered_manifest"
+count="$(wc -l < "$filtered_manifest")"
+if [ "$count" -eq 0 ]; then
+	echo "[fetch] FATAL: filtered repo manifest is empty for COMPONENTS='$COMPONENTS'" >&2
+	exit 1
+fi
+( cd "$DEST" && sha256sum -c "$filtered_manifest" --quiet )
+echo "[fetch] repo manifest OK ($count files verified for COMPONENTS='$COMPONENTS')"
+rm -f "$filtered_manifest"
+trap - EXIT
 
 # ---- coverage self-check: every group mk-rootfs-trixie.sh installs
 #      must be present after fetch (fail BEFORE the build, not mid-build).
