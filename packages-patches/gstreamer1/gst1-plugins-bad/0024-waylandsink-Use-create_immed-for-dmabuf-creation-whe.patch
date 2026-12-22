@@ -1,0 +1,68 @@
+From 7da07b1b66d7bea2678bdd88c40870bee6709985 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:40:15 +0800
+Subject: [PATCH] waylandsink: Use create_immed for dmabuf creation when
+ supported
+
+Use zwp_linux_buffer_params_v1_create_immed when the protocol version
+supports it, while retaining the asynchronous create() fallback for
+older compositors.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ gst-libs/gst/wayland/gstwllinuxdmabuf.c | 34 +++++++++++++++----------
+ 1 file changed, 21 insertions(+), 13 deletions(-)
+
+diff --git a/gst-libs/gst/wayland/gstwllinuxdmabuf.c b/gst-libs/gst/wayland/gstwllinuxdmabuf.c
+index cb77324..9408a73 100644
+--- a/gst-libs/gst/wayland/gstwllinuxdmabuf.c
++++ b/gst-libs/gst/wayland/gstwllinuxdmabuf.c
+@@ -141,6 +141,7 @@ gst_wl_linux_dmabuf_construct_wl_buffer (GstBuffer * buf,
+   } else {
+     GST_ERROR_OBJECT (display, "GstVideoMeta is needed to carry DMABuf using "
+         "'memory:DMABuf' caps feature.");
++    data.wbuf = NULL;
+     goto out;
+   }
+ 
+@@ -183,19 +184,26 @@ gst_wl_linux_dmabuf_construct_wl_buffer (GstBuffer * buf,
+     }
+   }
+ 
+-  /* Request buffer creation */
+-  zwp_linux_buffer_params_v1_add_listener (params, &params_listener, &data);
+-  zwp_linux_buffer_params_v1_create (params, width, height, fourcc, flags);
+-
+-  /* Wait for the request answer */
+-  wl_display_flush (gst_wl_display_get_display (display));
+-  data.wbuf = (gpointer) 0x1;
+-  timeout = g_get_monotonic_time () + G_TIME_SPAN_SECOND;
+-  while (data.wbuf == (gpointer) 0x1) {
+-    if (!g_cond_wait_until (&data.cond, &data.lock, timeout)) {
+-      GST_ERROR_OBJECT (mem->allocator, "zwp_linux_buffer_params_v1 time out");
+-      zwp_linux_buffer_params_v1_destroy (params);
+-      data.wbuf = NULL;
++  if (zwp_linux_buffer_params_v1_get_version (params) >=
++      ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED_SINCE_VERSION) {
++    data.wbuf = zwp_linux_buffer_params_v1_create_immed (params, width,
++        height, fourcc, flags);
++    zwp_linux_buffer_params_v1_destroy (params);
++  } else {
++    /* Request buffer creation asynchronously on older protocol versions */
++    zwp_linux_buffer_params_v1_add_listener (params, &params_listener, &data);
++    zwp_linux_buffer_params_v1_create (params, width, height, fourcc, flags);
++
++    wl_display_flush (gst_wl_display_get_display (display));
++    data.wbuf = (gpointer) 0x1;
++    timeout = g_get_monotonic_time () + G_TIME_SPAN_SECOND;
++    while (data.wbuf == (gpointer) 0x1) {
++      if (!g_cond_wait_until (&data.cond, &data.lock, timeout)) {
++        GST_ERROR_OBJECT (mem->allocator,
++            "zwp_linux_buffer_params_v1 time out");
++        zwp_linux_buffer_params_v1_destroy (params);
++        data.wbuf = NULL;
++      }
+     }
+   }
+ 

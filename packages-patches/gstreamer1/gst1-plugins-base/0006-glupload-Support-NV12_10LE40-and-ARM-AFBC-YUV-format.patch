@@ -1,0 +1,213 @@
+From d97ae4f6c85a914e914bc1be4a96d3b0dbd3f53a Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:34:42 +0800
+Subject: [PATCH] glupload: Support NV12_10LE40 and ARM AFBC YUV formats
+
+Support importing NV12_10LE40 and Rockchip single-planar ARM AFBC YUV
+buffers (YU08, YU10, NV20, YUYV with sparse 16x16 AFBC modifier) via
+EGL dmabuf and video-info-dma, keeping AFBC entries last in the format
+map so reverse lookups continue returning linear fourccs.
+
+Drop the redundant !with_modifiers check inside the is_afbc branch of
+gst_egl_image_from_dmabuf_direct_target_with_dma_drm().
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ gst-libs/gst/gl/egl/gsteglimage.c   | 50 +++++++++++++++++++++++++++--
+ gst-libs/gst/gl/gstglmemory.h       |  2 +-
+ gst-libs/gst/video/video-info-dma.c | 40 +++++++++++++++++++++++
+ gst-libs/gst/video/video-info-dma.h | 10 ++++++
+ 4 files changed, 99 insertions(+), 3 deletions(-)
+
+diff --git a/gst-libs/gst/gl/egl/gsteglimage.c b/gst-libs/gst/gl/egl/gsteglimage.c
+index 6de3182..b97b9ca 100644
+--- a/gst-libs/gst/gl/egl/gsteglimage.c
++++ b/gst-libs/gst/gl/egl/gsteglimage.c
+@@ -105,6 +105,18 @@
+ #define DRM_FORMAT_ABGR16161616   fourcc_code('A', 'B', '4', '8')
+ #endif
+ 
++#ifndef DRM_FORMAT_YUV420_8BIT
++#define DRM_FORMAT_YUV420_8BIT    fourcc_code('Y', 'U', '0', '8')
++#endif
++
++#ifndef DRM_FORMAT_YUV420_10BIT
++#define DRM_FORMAT_YUV420_10BIT   fourcc_code('Y', 'U', '1', '0')
++#endif
++
++#ifndef DRM_FORMAT_MOD_VENDOR_ARM
++#define DRM_FORMAT_MOD_VENDOR_ARM 0x08
++#endif
++
+ #ifndef EGL_LINUX_DMA_BUF_EXT
+ #define EGL_LINUX_DMA_BUF_EXT 0x3270
+ #endif
+@@ -874,10 +886,12 @@ gst_egl_image_from_dmabuf_direct_target_with_dma_drm (GstGLContext * context,
+ {
+   EGLImageKHR img;
+   const GstVideoInfo *in_info = &in_info_dma->vinfo;
++  GstVideoFormat format = GST_VIDEO_INFO_FORMAT (in_info);
+   guint32 fourcc;
+-  guint64 modifier;
++  guint64 modifier = DRM_FORMAT_MOD_LINEAR;
+   gint i;
+   gboolean with_modifiers;
++  gboolean is_afbc;
+ 
+   /* Explanation of array length:
+    * - 6 plane independent values are at the start (width, height, format FourCC)
+@@ -887,6 +901,7 @@ gst_egl_image_from_dmabuf_direct_target_with_dma_drm (GstGLContext * context,
+    */
+   guintptr attribs[41];         /* 6 + 10 * 3 + 4 + 1 */
+   gint atti = 0;
++  gfloat stride_scale = 1.0f;
+ 
+   if (!gst_egl_image_check_dmabuf_direct_with_dma_drm (context, in_info_dma,
+           target))
+@@ -900,6 +915,37 @@ gst_egl_image_from_dmabuf_direct_target_with_dma_drm (GstGLContext * context,
+   if (!with_modifiers && modifier != DRM_FORMAT_MOD_LINEAR)
+     return NULL;
+ 
++  /*
++   * DMA-DRM infos describe AFBC buffers with an ARM AFBC modifier and
++   * single-plane fourcc; require the ARM modifier so linear YUYV/NV20
++   * buffers are not misclassified as AFBC.
++   */
++  is_afbc = modifier != DRM_FORMAT_MOD_LINEAR &&
++      modifier != DRM_FORMAT_MOD_INVALID &&
++      (modifier >> 56) == DRM_FORMAT_MOD_VENDOR_ARM &&
++      (fourcc == DRM_FORMAT_YUV420_8BIT ||
++          fourcc == DRM_FORMAT_YUV420_10BIT ||
++          fourcc == DRM_FORMAT_NV20 || fourcc == DRM_FORMAT_YUYV);
++
++  if (is_afbc) {
++    /* Mali uses these formats instead */
++    if (format == GST_VIDEO_FORMAT_NV12)
++      stride_scale = 1.5;
++    else if (format == GST_VIDEO_FORMAT_NV12_10LE40)
++      stride_scale = 1.5;
++    else if (format == GST_VIDEO_FORMAT_NV16)
++      stride_scale = 2;
++    else if (fourcc == DRM_FORMAT_YUV420_8BIT)
++      stride_scale = 1.5;
++    else if (fourcc == DRM_FORMAT_YUV420_10BIT)
++      stride_scale = 1.5;
++    else if (fourcc == DRM_FORMAT_NV20
++        || fourcc == DRM_FORMAT_YUYV)
++      stride_scale = 2;
++
++    n_planes = 1;
++  }
++
+   /* EGL DMABuf importation supports a maximum of 3 planes */
+   if (G_UNLIKELY (n_planes > 3))
+     return NULL;
+@@ -918,7 +964,7 @@ gst_egl_image_from_dmabuf_direct_target_with_dma_drm (GstGLContext * context,
+     attribs[atti++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
+     attribs[atti++] = offset[0];
+     attribs[atti++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
+-    attribs[atti++] = get_egl_stride (in_info, 0);
++    attribs[atti++] = get_egl_stride (in_info, 0) * stride_scale;
+     if (with_modifiers && modifier != DRM_FORMAT_MOD_INVALID) {
+       attribs[atti++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
+       attribs[atti++] = modifier & 0xffffffff;
+diff --git a/gst-libs/gst/gl/gstglmemory.h b/gst-libs/gst/gl/gstglmemory.h
+index 4ef02ce..5306a5a 100644
+--- a/gst-libs/gst/gl/gstglmemory.h
++++ b/gst-libs/gst/gl/gstglmemory.h
+@@ -68,7 +68,7 @@ GType gst_gl_memory_allocator_get_type(void);
+ #define GST_GL_MEMORY_VIDEO_FORMATS_STR \
+     "{ RGBA, BGRA, RGBx, BGRx, ARGB, ABGR, xRGB, xBGR, GBRA, GBR, RGBP, BGRP, RGB, BGR, RGB16, BGR16, " \
+     "AYUV, VUYA, A444, A422, Y410, I420, YV12, NV12, NV21, NV16, NV61, NV24, YUY2, UYVY, Y210, Y41B, " \
+-    "Y42B, Y444, GRAY8, GRAY16_LE, GRAY16_BE, ARGB64, A420, AV12, NV12_16L32S, NV12_4L4, RBGA, v210" \
++    "Y42B, Y444, GRAY8, GRAY16_LE, GRAY16_BE, ARGB64, A420, AV12, NV12_10LE40, NV12_16L32S, NV12_4L4, RBGA, v210" \
+     GST_GL_MEMORY_VIDEO_EXT_FORMATS "}"
+ 
+ /**
+diff --git a/gst-libs/gst/video/video-info-dma.c b/gst-libs/gst/video/video-info-dma.c
+index 3a35a70..8e43c15 100644
+--- a/gst-libs/gst/video/video-info-dma.c
++++ b/gst-libs/gst/video/video-info-dma.c
+@@ -348,6 +348,22 @@ gst_video_info_dma_drm_from_video_info (GstVideoInfoDmaDrm * drm_info,
+   if (fourcc == DRM_FORMAT_INVALID)
+     return FALSE;
+ 
++  if (GST_VIDEO_INFO_IS_AFBC (info)) {
++    /* Mali uses these formats instead */
++    if (format == GST_VIDEO_FORMAT_NV12) {
++      fourcc = DRM_FORMAT_YUV420_8BIT;
++    } else if (format == GST_VIDEO_FORMAT_NV12_10LE40) {
++      fourcc = DRM_FORMAT_YUV420_10BIT;
++    } else if (format == GST_VIDEO_FORMAT_NV16) {
++      fourcc = DRM_FORMAT_YUYV;
++    } else if (format == GST_VIDEO_FORMAT_NV16_10LE40) {
++      fourcc = DRM_FORMAT_NV20;
++    } else {
++      GST_INFO ("unsupported format for AFBC");
++      return FALSE;
++    }
++  }
++
+   drm_info->vinfo = *info;
+   drm_info->drm_fourcc = fourcc;
+   drm_info->drm_modifier = modifier;
+@@ -530,6 +546,20 @@ gst_video_dma_drm_fourcc_to_string (guint32 fourcc, guint64 modifier)
+ }
+ 
+ /* *INDENT-OFF* */
++
++/* The ARM AFBC modifier Rockchip decoders and planes use for YUV */
++#ifndef AFBC_FORMAT_MOD_BLOCK_SIZE_16x16
++#define AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 (1ULL)
++#endif
++
++#ifndef AFBC_FORMAT_MOD_SPARSE
++#define AFBC_FORMAT_MOD_SPARSE (1ULL << 6)
++#endif
++
++#define DRM_FORMAT_MOD_ARM_AFBC_RK \
++  (DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_SPARSE) | \
++   DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16))
++
+ static const struct FormatMap
+ {
+   GstVideoFormat format;
+@@ -596,6 +626,16 @@ static const struct FormatMap
+   {GST_VIDEO_FORMAT_GRAY16_BE, DRM_FORMAT_R16 | DRM_FORMAT_BIG_ENDIAN, DRM_FORMAT_MOD_LINEAR},
+   {GST_VIDEO_FORMAT_NV16_10LE40, DRM_FORMAT_NV20, DRM_FORMAT_MOD_LINEAR},
+   {GST_VIDEO_FORMAT_P016_LE, DRM_FORMAT_P016, DRM_FORMAT_MOD_LINEAR},
++  /* Keep the AFBC entries last: the gst-format lookups are first-match
++   * and must keep resolving to the linear fourccs. */
++  {GST_VIDEO_FORMAT_NV12, DRM_FORMAT_YUV420_8BIT,
++      DRM_FORMAT_MOD_ARM_AFBC_RK},
++  {GST_VIDEO_FORMAT_NV12_10LE40, DRM_FORMAT_YUV420_10BIT,
++      DRM_FORMAT_MOD_ARM_AFBC_RK},
++  {GST_VIDEO_FORMAT_NV16_10LE40, DRM_FORMAT_NV20,
++      DRM_FORMAT_MOD_ARM_AFBC_RK},
++  {GST_VIDEO_FORMAT_NV16, DRM_FORMAT_YUYV,
++      DRM_FORMAT_MOD_ARM_AFBC_RK},
+ };
+ /* *INDENT-ON* */
+ 
+diff --git a/gst-libs/gst/video/video-info-dma.h b/gst-libs/gst/video/video-info-dma.h
+index 2ad63ab..3ebd7de 100644
+--- a/gst-libs/gst/video/video-info-dma.h
++++ b/gst-libs/gst/video/video-info-dma.h
+@@ -25,6 +25,16 @@
+ 
+ G_BEGIN_DECLS
+ 
++#ifndef GST_VIDEO_FLAG_ARM_AFBC
++#define GST_VIDEO_FLAG_ARM_AFBC (1UL << 31)
++#define GST_VIDEO_INFO_SET_AFBC(i) \
++  GST_VIDEO_INFO_FLAG_SET (i, GST_VIDEO_FLAG_ARM_AFBC)
++#define GST_VIDEO_INFO_UNSET_AFBC(i) \
++  GST_VIDEO_INFO_FLAG_UNSET (i, GST_VIDEO_FLAG_ARM_AFBC)
++#define GST_VIDEO_INFO_IS_AFBC(i) \
++  GST_VIDEO_INFO_FLAG_IS_SET (i, GST_VIDEO_FLAG_ARM_AFBC)
++#endif
++
+ /**
+  * GST_VIDEO_DMA_DRM_CAPS_MAKE:
+  *

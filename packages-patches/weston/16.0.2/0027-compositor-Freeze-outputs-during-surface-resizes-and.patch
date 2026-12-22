@@ -1,0 +1,708 @@
+From 26b3c9d9fcafcb389c75cb6f66d1dba0d76dba7d Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Mon, 23 Mar 2026 18:41:23 +0800
+Subject: [PATCH] compositor: Freeze outputs during surface resizes and display
+ freeze
+
+Delay repaint when a fullscreen or maximized desktop surface, panel,
+or background surface is changing size, and track per-surface how long
+a resize has been freezing its output (budget configurable via
+WESTON_DRM_RESIZE_FREEZE_MS, default 1000ms). Also support freezing
+the display when the file specified by WESTON_FREEZE_DISPLAY exists.
+
+A frozen output keeps delivering its frame callbacks, releases the
+FIFO barriers and refreshes its nodes, while the DRM backend skips it
+in the flush and failure recovery. A repaint flush the kernel rejects
+with EINVAL arms retry_with_modeset for a modeset on the commits that
+follow, and an empty commit asks for no async flip.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ desktop-shell/shell.c                |  19 ++
+ include/libweston/libweston.h        |  22 +++
+ libweston/backend-drm/drm-internal.h |   1 +
+ libweston/backend-drm/drm.c          |  44 ++++-
+ libweston/backend-drm/kms.c          |  54 +++++-
+ libweston/compositor.c               | 266 +++++++++++++++++++++++----
+ libweston/desktop/surface.c          |  58 ++++++
+ 7 files changed, 431 insertions(+), 33 deletions(-)
+
+diff --git a/desktop-shell/shell.c b/desktop-shell/shell.c
+index c948ba103..1389161be 100644
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -2650,6 +2650,14 @@ background_committed(struct weston_surface *es,
+ 	weston_view_move_to_layer(sh_output->background_view,
+ 				  &shell->background_layer.view_list);
+ 	weston_output_set_ready(sh_output->output);
++
++	/* The shell surface has taken the new size: the resize is
++	 * over, so the freeze protection starts fresh, exactly like
++	 * the client surfaces do when they answer. */
++	es->wait_for_resizing = false;
++	es->resize_freeze_abandoned = false;
++	es->resize_freeze_total_ms = 0;
++	es->resize_freeze_timing = false;
+ }
+ 
+ static void
+@@ -2700,6 +2708,7 @@ desktop_shell_set_background(struct wl_client *client,
+ 	str_printf(&label, "background for output %s", surface->output->name);
+ 	weston_surface_set_label(surface, label);
+ 
++	surface->wait_for_resizing = true;
+ 	weston_desktop_shell_send_configure(resource, 0,
+ 					    surface_resource,
+ 					    surface->output->width,
+@@ -2763,6 +2772,14 @@ panel_committed(struct weston_surface *es,
+ 	assert(sh_output->panel_view);
+ 	pos = weston_coord_global_add(output->pos, sh_output->panel_offset);
+ 	weston_view_set_position(sh_output->panel_view, pos);
++
++	/* The shell surface has taken the new size: the resize is
++	 * over, so the freeze protection starts fresh, exactly like
++	 * the client surfaces do when they answer. */
++	es->wait_for_resizing = false;
++	es->resize_freeze_abandoned = false;
++	es->resize_freeze_total_ms = 0;
++	es->resize_freeze_timing = false;
+ }
+ 
+ static void
+@@ -2823,6 +2840,7 @@ desktop_shell_set_panel(struct wl_client *client,
+ 	str_printf(&label, "panel for output %s", surface->output->name);
+ 	weston_surface_set_label(surface, label);
+ 
++	surface->wait_for_resizing = true;
+ 	weston_desktop_shell_send_configure(resource, 0,
+ 					    surface_resource,
+ 					    surface->output->width,
+@@ -4444,6 +4462,7 @@ shell_resize_surface_to_output(struct desktop_shell *shell,
+ 	if (!surface)
+ 		return;
+ 
++	surface->wait_for_resizing = true;
+ 	weston_desktop_shell_send_configure(shell->child.desktop_shell, 0,
+ 					surface->resource,
+ 					output->width,
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index aa70e6883..5f77761d3 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -625,6 +625,9 @@ struct weston_output {
+ 
+ 	/** fifo_v1 - list of surfaces to clear next repaint */
+ 	struct wl_list fifo_barrier_surfaces;
++
++	/* Display freeze deadline */
++	struct timespec freeze_until;
+ };
+ 
+ enum weston_pointer_motion_mask {
+@@ -2185,6 +2188,25 @@ struct weston_surface {
+ 	/** wp_alpha_modifier_v1 */
+ 	float alpha_modifier;
+ 	struct weston_alpha_modifier_surface *ams;
++
++	/** delay output repaint when surface is resizing */
++	bool wait_for_resizing;
++
++	/** the resize freeze for this surface was given up on: the
++	 * client does not follow the configure, so stop delaying the
++	 * output repaint for it. Kept at the end of the struct to not
++	 * move any existing member. */
++	bool resize_freeze_abandoned;
++
++	/** accounting for the resize freeze cap: the last point the
++	 * surface was seen resizing and the accumulated time */
++	struct timespec resize_freeze_last;
++	int64_t resize_freeze_total_ms;
++
++	/** Whether resize_freeze_last holds a sample. The timestamp
++	 * itself cannot be the flag: the first second of the
++	 * monotonic clock is a real time too. */
++	bool resize_freeze_timing;
+ };
+ 
+ struct weston_subsurface {
+diff --git a/libweston/backend-drm/drm-internal.h b/libweston/backend-drm/drm-internal.h
+index f73b31356..6b455f70a 100644
+--- a/libweston/backend-drm/drm-internal.h
++++ b/libweston/backend-drm/drm-internal.h
+@@ -220,6 +220,7 @@ struct drm_device {
+ 	bool will_repaint;
+ 
+ 	enum drm_recovery_status recovery_status;
++	bool retry_with_modeset;
+ 
+ 	int32_t atomic_completes_pending;
+ 
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index 16630998d..2d3b81a88 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -1233,6 +1233,16 @@ drm_repaint_flush_device(struct drm_device *device)
+ 		if (!base->will_repaint || !tmp || tmp->device != device)
+ 			continue;
+ 
++		/* An output that never entered the pending state has
++		 * nothing to fail: a frozen output is skipped by the
++		 * repaint but keeps will_repaint set. */
++		if (base->repaint_status != REPAINT_AWAITING_COMPLETION) {
++			drm_debug(b, "\t\t[repaint] flush failure: leaving "
++				     "output '%s' alone, not awaiting completion\n",
++				  base->name);
++			continue;
++		}
++
+ 		/* We shouldn't be failing at all when using a previous state,
+ 		 * and when we do it can lead to choppy frame scheduling.
+ 		 * Keep track of any failures and if we have a few, just give
+@@ -1257,11 +1267,33 @@ drm_repaint_flush_device(struct drm_device *device)
+ 		if (!base->will_repaint || !tmp || tmp->device != device)
+ 			continue;
+ 
++		/* Do not touch an output that never entered the pending
++		 * state: restarting or resetting a frozen output would
++		 * either trip the restart assert or stop the freeze loop
++		 * for good. */
++		if (base->repaint_status != REPAINT_AWAITING_COMPLETION) {
++			drm_debug(b, "\t\t[repaint] failure recovery: leaving "
++				     "output '%s' alone, not awaiting completion\n",
++				  base->name);
++			continue;
++		}
++
+ 		if (ret == -EBUSY || failed_reuse)
+ 			weston_output_schedule_repaint_restart(base);
+ 		else
+ 			weston_output_schedule_repaint_reset(base);
+ 	}
++
++	/* A commit the kernel rejects with EINVAL may be one that
++	 * carries a mode change without the allowance for a modeset:
++	 * a frozen output can have finished a recovery before its
++	 * own mode switch was committed. Arm the allowance for the
++	 * commits that follow, until one of them succeeds; the
++	 * allowance changes nothing unless a commit carries a mode
++	 * change, and a failure that persists keeps the normal
++	 * repaint retry cycle. */
++	if (ret == -EINVAL)
++		device->retry_with_modeset = true;
+ }
+ 
+ /**
+@@ -2780,8 +2812,18 @@ drm_output_deinit_planes(struct drm_output *output)
+ 	}
+ 
+ 	wl_list_for_each_safe(handle, next_handle,
+-			      &output->plane_handle_list, link)
++			      &output->plane_handle_list, link) {
++		struct drm_plane_state *pcur = handle->plane->state_cur;
++
++		/* Drop the plane's current state as well: an orphaned
++		 * state would keep claiming the plane, and the
++		 * recovery reset would then leave it enabled. Only
++		 * reset a state this output owns: the plane may be
++		 * scanning out for another output right now. */
++		if (pcur && (!pcur->handle || pcur->handle->output == output))
++			drm_plane_reset_state(handle->plane);
+ 		drm_plane_destroy_handle(handle);
++	}
+ }
+ 
+ static struct weston_drm_format_array *
+diff --git a/libweston/backend-drm/kms.c b/libweston/backend-drm/kms.c
+index 0e668802d..1feb28f91 100644
+--- a/libweston/backend-drm/kms.c
++++ b/libweston/backend-drm/kms.c
+@@ -2080,6 +2080,12 @@ drm_pending_state_apply_atomic(struct drm_pending_state *pending_state,
+ 		break;
+ 	}
+ 
++	/* A commit the kernel rejected because it carried a mode
++	 * change without the allowance for a modeset is retried once
++	 * with it. */
++	if (device->retry_with_modeset)
++		flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
++
+ 	if (device->recovery_status == DRM_RECOVERY_SCHEDULED) {
+ 		struct weston_head *head_base;
+ 		struct drm_head *head;
+@@ -2144,8 +2150,37 @@ drm_pending_state_apply_atomic(struct drm_pending_state *pending_state,
+ 		}
+ 
+ 		/* Disable all the planes; planes which are being used will
+-		 * override this state in the output-state application. */
++		 * override this state in the output-state application.
++		 * A plane that is showing a frame and is not overridden
++		 * here belongs to a frozen output holding its image
++		 * outside of the pending state: keep it, or the reset
++		 * would blank exactly that output. */
+ 		wl_list_for_each(plane, &device->plane_list, link) {
++			struct drm_plane_state *ps;
++
++			if (plane->state_cur && plane->state_cur->fb) {
++				bool overridden = false;
++
++				wl_list_for_each(output_state,
++						 &pending_state->output_list,
++						 link) {
++					wl_list_for_each(ps,
++							 &output_state->plane_list,
++							 link) {
++						if (ps->plane == plane) {
++							overridden = true;
++							break;
++						}
++					}
++					if (overridden)
++						break;
++				}
++				if (!overridden) {
++					drm_debug(b, "\t\t[atomic] keeping plane %lu for a frozen output\n",
++						  (unsigned long) plane->plane_id);
++					continue;
++				}
++			}
+ 			drm_debug(b, "\t\t[atomic] starting with plane %lu disabled\n",
+ 				  (unsigned long) plane->plane_id);
+ 			plane_add_prop(req, plane, WDRM_PLANE_CRTC_ID, 0);
+@@ -2169,6 +2204,11 @@ drm_pending_state_apply_atomic(struct drm_pending_state *pending_state,
+ 		ret |= drm_output_apply_state_atomic(output_state, req, &flags);
+ 	}
+ 
++	/* A commit without outputs has no page flip: asking for an
++	 * asynchronous flip would be rejected. */
++	if (wl_list_empty(&pending_state->output_list))
++		may_tear = false;
++
+ 	if (ret != 0) {
+ 		weston_log("atomic: couldn't compile atomic state\n");
+ 		if (mode == DRM_STATE_TEST_ONLY)
+@@ -2205,6 +2245,8 @@ drm_pending_state_apply_atomic(struct drm_pending_state *pending_state,
+ 		goto out;
+ 	}
+ 
++	device->retry_with_modeset = false;
++
+ 	wl_list_for_each_safe(output_state, tmp, &pending_state->output_list,
+ 			      link)
+ 		drm_output_assign_state(output_state, mode);
+@@ -2276,6 +2318,16 @@ drm_pending_state_apply(struct drm_pending_state *pending_state)
+ 	bool failed = false;
+ 
+ 	if (wl_list_empty(&pending_state->output_list)) {
++		/* Every output of this device is frozen. A pending
++		 * recovery must still run its reset: the unused heads
++		 * and CRTCs are disabled while the frozen outputs keep
++		 * their planes through the reset. The recovery is
++		 * completed immediately: an empty commit has no page
++		 * flip whose completion could complete it later. */
++		if (device->recovery_status == DRM_RECOVERY_SCHEDULED)
++			return drm_pending_state_apply_atomic(
++					pending_state, DRM_STATE_APPLY_SYNC);
++
+ 		drm_pending_state_free(pending_state);
+ 		return 0;
+ 	}
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 2707549dc..abab9bccf 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -3916,6 +3916,49 @@ weston_output_latch(struct weston_output *output)
+ 	weston_fifo_output_clear_barriers(output);
+ }
+ 
++static void
++weston_output_send_frame_callbacks(struct weston_output *output,
++				   uint32_t frame_time_msec,
++				   bool take_feedback)
++{
++	struct wl_resource *cb, *cnext;
++	struct wl_list frame_callback_list;
++	struct weston_paint_node *pnode;
++
++	wl_list_init(&frame_callback_list);
++	wl_list_for_each(pnode, &output->paint_node_z_order_list,
++			 z_order_link) {
++		/* Note: This operation is safe to do multiple times on
++		 * the same surface.
++		 */
++		if (pnode->surface->output != output)
++			continue;
++
++		/*
++		 * avoid adding pnode's frame callbacks/presented
++		 * feedback to the respective lists if pnode/surface
++		 * is occluded
++		 */
++		if (!pixman_region32_not_empty(&pnode->visible)) {
++			/* Allow resizing */
++			if (!pnode->surface->wait_for_resizing)
++				continue;
++		}
++
++		wl_list_insert_list(&frame_callback_list,
++				    &pnode->surface->frame_callback_list);
++		wl_list_init(&pnode->surface->frame_callback_list);
++
++		if (take_feedback)
++			weston_output_take_feedback_list(output, pnode->surface);
++	}
++
++	wl_resource_for_each_safe(cb, cnext, &frame_callback_list) {
++		wl_callback_send_done(cb, frame_time_msec);
++		wl_resource_destroy(cb);
++	}
++}
++
+ static int
+ weston_output_repaint(struct weston_output *output)
+ {
+@@ -3923,8 +3966,6 @@ weston_output_repaint(struct weston_output *output)
+ 	struct weston_compositor *ec = output->compositor;
+ 	struct weston_paint_node *pnode;
+ 	struct weston_animation *animation, *next;
+-	struct wl_resource *cb, *cnext;
+-	struct wl_list frame_callback_list;
+ 	int r;
+ 	uint32_t frame_time_msec;
+ 	enum weston_hdcp_protection highest_requested = WESTON_HDCP_DISABLE;
+@@ -4019,35 +4060,7 @@ weston_output_repaint(struct weston_output *output)
+ 
+ 	frame_time_msec = timespec_to_msec(&output->frame_time);
+ 
+-	wl_list_init(&frame_callback_list);
+-	wl_list_for_each(pnode, &output->paint_node_z_order_list,
+-			 z_order_link) {
+-		/* Note: This operation is safe to do multiple times on the
+-		 * same surface.
+-		 */
+-		if (pnode->surface->output != output)
+-			continue;
+-
+-		/*
+-		 * avoid adding pnode's frame callbacks/presented
+-		 * feedback to the respective lists if pnode/surface is
+-		 * occluded
+-		 */
+-		if (!pixman_region32_not_empty(&pnode->visible))
+-			continue;
+-
+-		wl_list_insert_list(&frame_callback_list,
+-				    &pnode->surface->frame_callback_list);
+-		wl_list_init(&pnode->surface->frame_callback_list);
+-
+-		weston_output_take_feedback_list(output, pnode->surface);
+-	}
+-
+-
+-	wl_resource_for_each_safe(cb, cnext, &frame_callback_list) {
+-		wl_callback_send_done(cb, frame_time_msec);
+-		wl_resource_destroy(cb);
+-	}
++	weston_output_send_frame_callbacks(output, frame_time_msec, true);
+ 
+ 	wl_list_for_each_safe(animation, next, &output->animation_list, link)
+ 		animation->frame(animation, output, &output->frame_time);
+@@ -4386,6 +4399,123 @@ surface_statistics_timer_handler(void *data)
+ 	return 0;
+ }
+ 
++/* The maximum time a surface may spend in the resize freeze. The
++ * freeze protects against tearing during a resize, but a client that
++ * does not follow the configure would keep it forever. The budget
++ * is per surface: the output stays frozen while any of its
++ * surfaces is still inside its own budget. */
++static int
++resize_freeze_max_msec(void)
++{
++	static int max_msec = -1;
++
++	if (max_msec < 0) {
++		const char *env = getenv("WESTON_DRM_RESIZE_FREEZE_MS");
++
++		max_msec = 1000;
++		if (env && env[0]) {
++			char *end = NULL;
++			long val;
++
++			val = strtol(env, &end, 10);
++			if (end != env && *end == '\0' && val >= 0 &&
++			    val <= 60000)
++				max_msec = (int)val;
++			else
++				weston_log("invalid WESTON_DRM_RESIZE_FREEZE_MS"
++					   " '%s', using %d\n", env, max_msec);
++		}
++	}
++
++	return max_msec;
++}
++
++static bool
++weston_output_should_freeze(struct weston_output *output)
++{
++	struct weston_paint_node *pnode;
++	struct timespec now;
++	struct timespec cap_now;
++	bool resizing = false;
++
++	weston_compositor_read_presentation_clock(output->compositor, &now);
++
++	if (clock_gettime(CLOCK_MONOTONIC, &cap_now) != 0)
++		cap_now = now;
++
++	wl_list_for_each(pnode, &output->paint_node_z_order_list,
++			 z_order_link) {
++		struct weston_surface *surface = pnode->surface;
++
++		/* Freeze output during ongoing surface resize. An
++		 * abandoned surface does not freeze the output again
++		 * until the client answers: the abandonment is the
++		 * latch, not the clock. */
++		if (surface->wait_for_resizing &&
++		    !surface->resize_freeze_abandoned) {
++			/* Account how long this surface has been
++			 * resizing. The budget belongs to one
++			 * resize: it starts fresh when the client
++			 * answers, and a long pause inside one
++			 * resize is not charged to it. */
++			if (surface->resize_freeze_timing) {
++				int64_t delta = timespec_sub_to_msec(
++					&cap_now, &surface->resize_freeze_last);
++
++				/* A long gap is not charged: the
++				 * surface was not resizing then.
++				 * What it already spent stays
++				 * spent, so a stall cannot buy
++				 * the surface a fresh budget. */
++				if (delta > 0 && delta < 1000)
++					surface->resize_freeze_total_ms +=
++						delta;
++			}
++			surface->resize_freeze_last = cap_now;
++			surface->resize_freeze_timing = true;
++
++			if (surface->resize_freeze_total_ms >
++			    resize_freeze_max_msec()) {
++				weston_log("resize freeze for surface "
++					   "'%s' abandoned after "
++					   "%dms\n",
++					   surface->label ? surface->label :
++					   "(unlabelled)",
++					   (int)surface->resize_freeze_total_ms);
++				surface->resize_freeze_abandoned = true;
++				surface->resize_freeze_total_ms = 0;
++			} else {
++				resizing = true;
++			}
++		}
++	}
++
++	if (resizing) {
++		/* Freeze output for 50ms after last surface resize */
++		timespec_add_msec(&output->freeze_until, &now, 50);
++		return true;
++	}
++
++	if (timespec_sub_to_msec(&output->freeze_until, &now) > 0)
++		return true;
++
++	{
++		static bool freeze_env_inited = false;
++		static const char *freeze_file = NULL;
++
++		if (!freeze_env_inited) {
++			freeze_env_inited = true;
++			freeze_file = getenv("WESTON_FREEZE_DISPLAY");
++			if (freeze_file && !freeze_file[0])
++				freeze_file = NULL;
++		}
++		if (freeze_file && !access(freeze_file, F_OK))
++			return true;
++	}
++
++	return false;
++}
++
+ static int
+ output_repaint_timer_handler(int fd, uint32_t mask, void *data)
+ {
+@@ -4454,10 +4584,84 @@ output_repaint_timer_handler(int fd, uint32_t mask, void *data)
+ 			if (!output->will_repaint)
+ 				continue;
+ 
++			/* A frozen output does not take part in this repaint:
++			 * it keeps its current frame. Scheduling the next
++			 * repaint keeps the freeze loop running, and because
++			 * nothing of this output enters the pending state of
++			 * the backend, the other outputs of the backend can
++			 * still present their frames. */
++			if (weston_output_should_freeze(output)) {
++				/* During a freeze it is enough to rebuild
++				 * when the scene has changed: a view
++				 * joining this output mid-freeze marks
++				 * either list flag. */
++				if (compositor->view_list_needs_rebuild ||
++				    output->paint_node_list_needs_rebuild) {
++					struct weston_paint_node *pnode;
++
++					weston_compositor_build_view_list(compositor);
++					weston_output_build_z_order_list(compositor,
++									 output);
++					/* The fresh paint nodes need the
++					 * early update before their
++					 * visibility is computed. */
++					wl_list_for_each(pnode,
++							 &output->paint_node_z_order_list,
++							 z_order_link)
++						paint_node_update_early(pnode);
++					output_update_visibility(output);
++					/* Only a real repaint updates
++					 * view->output_visibility_mask:
++					 * keep its readers conservative
++					 * until then. */
++					wl_list_for_each(pnode,
++							 &output->paint_node_z_order_list,
++							 z_order_link)
++						pnode->surface->output_visibility_dirty_mask |=
++							(1u << output->id);
++				}
++
++				/* A frozen output keeps delivering frame
++				 * callbacks: a client that waits for one
++				 * before acknowledging a resize must not
++				 * stall until the freeze ends. The last
++				 * presented frame time is used, so the
++				 * timestamps stay monotonic across the
++				 * freeze boundary. Do not take presentation
++				 * feedback on frozen ticks since no frame is
++				 * actually presented. */
++				weston_output_send_frame_callbacks(
++					output,
++					(uint32_t)timespec_to_msec(
++							&output->frame_time),
++					false);
++				/* The latch that releases the FIFO
++				 * barriers does not run for a frozen
++				 * output, so release them here: a
++				 * FIFO-paced client must not wait for
++				 * the freeze to end. */
++				weston_fifo_output_clear_barriers(output);
++				/* Do not accumulate repaint debt across a
++				 * main loop stall: the freeze has no
++				 * frames to catch up. */
++				if (timespec_sub_to_nsec(&output->next_repaint,
++							 &now) < 0)
++					output->next_repaint = now;
++				timespec_add_nsec(&output->next_repaint,
++						  &output->next_repaint,
++						  millihz_to_nsec(output->current_mode->refresh));
++
++				output->repainted = false;
++				output->repaint_status = REPAINT_SCHEDULED;
++				weston_output_damage(output);
++				continue;
++			}
++
+ 			ret = weston_output_repaint(output);
+ 			if (ret)
+ 				break;
+ 		}
++
+ 		if (ret == 0) {
+ 			if (backend->repaint_flush)
+ 				backend->repaint_flush(backend);
+diff --git a/libweston/desktop/surface.c b/libweston/desktop/surface.c
+index 3c77a4b9c..8ca6256e6 100644
+--- a/libweston/desktop/surface.c
++++ b/libweston/desktop/surface.c
+@@ -78,6 +78,9 @@ struct weston_desktop_surface {
+ 		struct wl_list grab_link;
+ 	};
+ 	struct wl_list grabbing_seats;
++
++	/** target size */
++	int32_t width, height;
+ };
+ 
+ static void
+@@ -184,6 +187,30 @@ weston_desktop_surface_destroy(struct weston_desktop_surface *surface)
+ 	free(surface);
+ }
+ 
++/* Check if a desktop surface is currently resizing and should delay
++ * output repaint. Returns true only for fullscreen/maximized surfaces
++ * whose current size doesn't match the target size. */
++static bool
++weston_desktop_surface_wait_for_resizing(struct weston_desktop_surface *surface)
++{
++	struct weston_geometry geom;
++
++	if (!weston_desktop_surface_get_maximized(surface) &&
++	    !weston_desktop_surface_get_pending_maximized(surface) &&
++	    !weston_desktop_surface_get_fullscreen(surface) &&
++	    !weston_desktop_surface_get_pending_fullscreen(surface))
++		return false;
++
++	if (!surface->width && !surface->height)
++		return false;
++
++	geom = weston_desktop_surface_get_geometry(surface);
++	if (geom.width != surface->width || geom.height != surface->height)
++		return true;
++
++	return false;
++}
++
+ static void
+ weston_desktop_surface_surface_committed(struct wl_listener *listener,
+ 					 void *data)
+@@ -217,6 +244,20 @@ weston_desktop_surface_surface_committed(struct wl_listener *listener,
+ 	}
+ 
+ 	surface->buffer_move = weston_coord_surface(0, 0, wsurface);
++
++	surface->surface->wait_for_resizing =
++		weston_desktop_surface_wait_for_resizing(surface);
++	/* The requested size is known now: if the surface is not
++	 * resizing any more, the freeze protection starts fresh. A
++	 * client that answers every configure keeps the protection for
++	 * every resize; a client that never answers is capped by the
++	 * budget instead, and it is armed again when it finally
++	 * answers. */
++	if (!surface->surface->wait_for_resizing) {
++		surface->surface->resize_freeze_abandoned = false;
++		surface->surface->resize_freeze_total_ms = 0;
++		surface->surface->resize_freeze_timing = false;
++	}
+ }
+ 
+ static void
+@@ -522,6 +563,23 @@ weston_desktop_surface_set_size(struct weston_desktop_surface *surface, int32_t
+ 		surface->implementation->set_size(surface,
+ 						  surface->implementation_data,
+ 						  width, height);
++
++	surface->width = width;
++	surface->height = height;
++
++	surface->surface->wait_for_resizing =
++		weston_desktop_surface_wait_for_resizing(surface);
++	/* The requested size is known now: if the surface is not
++	 * resizing any more, the freeze protection starts fresh. A
++	 * client that answers every configure keeps the protection for
++	 * every resize; a client that never answers is capped by the
++	 * budget instead, and it is armed again when it finally
++	 * answers. */
++	if (!surface->surface->wait_for_resizing) {
++		surface->surface->resize_freeze_abandoned = false;
++		surface->surface->resize_freeze_total_ms = 0;
++		surface->surface->resize_freeze_timing = false;
++	}
+ }
+ 
+ WL_EXPORT void

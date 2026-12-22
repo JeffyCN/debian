@@ -1,0 +1,29 @@
+From bbef80e60190c161be2e60d56bf36c5839676919 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 10 Apr 2026 18:16:55 +0800
+Subject: [PATCH] renderer-gl: Zero RGB for fully transparent fragments
+
+Set RGB to black when alpha is zero to avoid potential color bleeding
+from transparent fragments during blending operations.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/renderer-gl/fragment.glsl | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/libweston/renderer-gl/fragment.glsl b/libweston/renderer-gl/fragment.glsl
+index 56668bda0..480b58ca2 100644
+--- a/libweston/renderer-gl/fragment.glsl
++++ b/libweston/renderer-gl/fragment.glsl
+@@ -565,6 +565,10 @@ fragment_input_color_premult()
+ 		color = color * vec4(1.0 - src.a) + src;
+ 	}
+ 
++	/* Zero RGB for fully transparent fragments to prevent color artifacts */
++	if (color.a == 0.0)
++		color.rgb = vec3(0, 0, 0);
++
+ 	return color;
+ }
+ 

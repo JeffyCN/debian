@@ -1,0 +1,37 @@
+From 25bcb349741d4d5010c82a25a734970ba6538818 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 22:31:02 +0800
+Subject: [PATCH] xvimagesink: Ignore expose-redraw when video not ready
+
+Check video dimensions under flow_lock before triggering an expose
+redraw when video caps have not been negotiated yet.
+
+See:
+https://github.com/JeffyCN/rockchip_mirrors/issues/26
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ sys/xvimage/xvimagesink.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/sys/xvimage/xvimagesink.c b/sys/xvimage/xvimagesink.c
+index b303686..be07362 100644
+--- a/sys/xvimage/xvimagesink.c
++++ b/sys/xvimage/xvimagesink.c
+@@ -1696,6 +1696,15 @@ gst_xv_image_sink_expose (GstVideoOverlay * overlay)
+ 
+   GST_DEBUG ("doing expose");
+   gst_xv_image_sink_xwindow_update_geometry (xvimagesink);
++
++  g_mutex_lock (&xvimagesink->flow_lock);
++  if (GST_VIDEO_SINK_WIDTH (xvimagesink) <= 0 ||
++      GST_VIDEO_SINK_HEIGHT (xvimagesink) <= 0) {
++    g_mutex_unlock (&xvimagesink->flow_lock);
++    return;
++  }
++  g_mutex_unlock (&xvimagesink->flow_lock);
++
+   gst_xv_image_sink_xvimage_put (xvimagesink, NULL);
+ }
+ 

@@ -1,0 +1,26 @@
+From b9493b49addf2f20e2496f115f4dc0e8bdf2c556 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:36:41 +0800
+Subject: [PATCH] waylandsink: Prefer to use waylandsink
+
+Bump waylandsink plugin rank from GST_RANK_MARGINAL to GST_RANK_PRIMARY.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ ext/wayland/gstwaylandsink.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ext/wayland/gstwaylandsink.c b/ext/wayland/gstwaylandsink.c
+index 3aa4540..a76f155 100644
+--- a/ext/wayland/gstwaylandsink.c
++++ b/ext/wayland/gstwaylandsink.c
+@@ -112,7 +112,7 @@ static void gst_wayland_sink_expose (GstVideoOverlay * overlay);
+ G_DEFINE_TYPE_WITH_CODE (GstWaylandSink, gst_wayland_sink, GST_TYPE_VIDEO_SINK,
+     G_IMPLEMENT_INTERFACE (GST_TYPE_VIDEO_OVERLAY,
+         gst_wayland_sink_videooverlay_init));
+-GST_ELEMENT_REGISTER_DEFINE (waylandsink, "waylandsink", GST_RANK_MARGINAL,
++GST_ELEMENT_REGISTER_DEFINE (waylandsink, "waylandsink", GST_RANK_PRIMARY,
+     GST_TYPE_WAYLAND_SINK);
+ 
+ static void

@@ -1,0 +1,109 @@
+From 8e2c92265669534672173f13a467b1590f798d1f Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:32:54 +0800
+Subject: [PATCH] kmssink: Support ignoring aspect ratio via property and env
+
+Add the force-aspect-ratio property and allow overriding aspect-ratio
+preservation via the KMSSINK_IGNORE_ASPECT environment variable.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ sys/kms/gstkmssink.c | 21 ++++++++++++++++++++-
+ sys/kms/gstkmssink.h |  3 +++
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
+index 0e805ba..945294e 100644
+--- a/sys/kms/gstkmssink.c
++++ b/sys/kms/gstkmssink.c
+@@ -102,6 +102,7 @@ enum
+   PROP_PLANE_PROPS,
+   PROP_FD,
+   PROP_SKIP_VSYNC,
++  PROP_FORCE_ASPECT_RATIO,
+   PROP_N,
+ };
+ 
+@@ -1668,7 +1669,7 @@ gst_kms_sink_calculate_display_ratio (GstKMSSink * self, GstVideoInfo * vinfo,
+   video_par_n = GST_VIDEO_INFO_PAR_N (vinfo);
+   video_par_d = GST_VIDEO_INFO_PAR_D (vinfo);
+ 
+-  if (self->can_scale) {
++  if (self->can_scale && self->keep_aspect && !self->force_ignore_aspect) {
+     gst_video_calculate_device_ratio (self->hdisplay, self->vdisplay,
+         self->mm_width, self->mm_height, &dpy_par_n, &dpy_par_d);
+   } else {
+@@ -2278,6 +2279,8 @@ gst_kms_sink_show_frame (GstVideoSink * vsink, GstBuffer * buf)
+ 
+ retry_set_plane:
+   gst_video_sink_center_rect (src, dst, &result, self->can_scale);
++  if (self->can_scale && (!self->keep_aspect || self->force_ignore_aspect))
++    result = dst;
+ 
+   result.x += self->render_rect.x;
+   result.y += self->render_rect.y;
+@@ -2528,6 +2531,9 @@ gst_kms_sink_set_property (GObject * object, guint prop_id,
+     case PROP_SKIP_VSYNC:
+       sink->skip_vsync = g_value_get_boolean (value);
+       break;
++    case PROP_FORCE_ASPECT_RATIO:
++      sink->keep_aspect = g_value_get_boolean (value);
++      break;
+     default:
+       if (!gst_video_overlay_set_property (object, PROP_N, prop_id, value))
+         G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+@@ -2587,6 +2593,9 @@ gst_kms_sink_get_property (GObject * object, guint prop_id,
+     case PROP_SKIP_VSYNC:
+       g_value_set_boolean (value, sink->skip_vsync);
+       break;
++    case PROP_FORCE_ASPECT_RATIO:
++      g_value_set_boolean (value, sink->keep_aspect);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -2618,12 +2627,17 @@ gst_kms_sink_init (GstKMSSink * sink)
+   sink->plane_id = -1;
+   sink->saved_zpos = -1;
+   sink->can_scale = TRUE;
++  sink->force_ignore_aspect = FALSE;
++  sink->keep_aspect = TRUE;
+   gst_poll_fd_init (&sink->pollfd);
+   sink->poll = gst_poll_new (TRUE);
+   gst_video_info_init (&sink->vinfo);
+   gst_video_info_dma_drm_init (&sink->vinfo_drm);
+   sink->skip_vsync = FALSE;
+ 
++  if (gst_kms_env_is_true ("KMSSINK_IGNORE_ASPECT"))
++    sink->force_ignore_aspect = TRUE;
++
+   sink->no_infoframe = FALSE;
+   sink->has_hdr_info = FALSE;
+   sink->has_sent_hdrif = FALSE;
+@@ -2825,6 +2839,11 @@ gst_kms_sink_class_init (GstKMSSinkClass * klass)
+       "Should be used for atomic drivers to avoid double vsync.", FALSE,
+       G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_CONSTRUCT);
+ 
++  g_properties[PROP_FORCE_ASPECT_RATIO] =
++      g_param_spec_boolean ("force-aspect-ratio", "Force aspect ratio",
++      "When enabled, scaling will respect original aspect ratio", TRUE,
++      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
++
+   g_object_class_install_properties (gobject_class, PROP_N, g_properties);
+ 
+   gst_video_overlay_install_properties (gobject_class, PROP_N);
+diff --git a/sys/kms/gstkmssink.h b/sys/kms/gstkmssink.h
+index cd075e8..2c34e1f 100644
+--- a/sys/kms/gstkmssink.h
++++ b/sys/kms/gstkmssink.h
+@@ -109,6 +109,9 @@ struct _GstKMSSink {
+   gchar colorimetry;
+   GstVideoMasteringDisplayInfo hdr_minfo;
+   GstVideoContentLightLevel hdr_cll;
++
++  gboolean keep_aspect;
++  gboolean force_ignore_aspect;
+ };
+ 
+ struct _GstKMSSinkClass {

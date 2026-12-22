@@ -1,0 +1,114 @@
+From d91b56b93e10fd7241c952694c4b9b988c1121f3 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 27 Feb 2019 17:06:58 +0800
+Subject: [PATCH] HACK: xdg-shell: Set window position via zero-sized geometry
+
+When set_window_geometry is called with 0x0 size, interpret x and y as
+window position. This is a workaround for missing window positioning API.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ desktop-shell/shell.c         |  7 +++++++
+ include/libweston/desktop.h   |  4 ++++
+ include/libweston/libweston.h |  2 ++
+ libweston/desktop/surface.c   | 14 ++++++++++++++
+ libweston/desktop/xdg-shell.c | 14 ++++++++++++++
+ 5 files changed, 41 insertions(+)
+
+diff --git a/desktop-shell/shell.c b/desktop-shell/shell.c
+index 2b8155caa..f6c1af37a 100644
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -3930,6 +3930,13 @@ weston_view_set_initial_position(struct weston_view *view,
+ 	pixman_rectangle32_t area;
+ 	struct weston_coord_global pos;
+ 
++	if (view->has_position) {
++		pos.c = weston_coord(view->geometry.pos_offset.x,
++				     view->geometry.pos_offset.y);
++		weston_view_set_position(view, pos);
++		return;
++	}
++
+ 	/* As a heuristic place the new window on the same output as the
+ 	 * pointer. Falling back to the output containing 0, 0.
+ 	 *
+diff --git a/include/libweston/desktop.h b/include/libweston/desktop.h
+index 8e348fa79..b9e4b5674 100644
+--- a/include/libweston/desktop.h
++++ b/include/libweston/desktop.h
+@@ -177,6 +177,10 @@ weston_desktop_surface_set_size(struct weston_desktop_surface *surface,
+ void
+ weston_desktop_surface_set_orientation(struct weston_desktop_surface *surface,
+ 				       enum weston_top_level_tiled_orientation tile_orientation);
++
++void
++weston_desktop_surface_set_position(struct weston_desktop_surface *surface,
++				    int32_t x, int32_t y);
+ void
+ weston_desktop_surface_close(struct weston_desktop_surface *surface);
+ void
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index 4ed5e74b8..9afb0c715 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -1893,6 +1893,8 @@ struct weston_view {
+ 		pixman_region32_t scissor; /* always a simple rect */
+ 	} geometry;
+ 
++	bool has_position;
++
+ 	/* State derived from geometry state, read-only.
+ 	 * This is updated by weston_view_update_transform().
+ 	 */
+diff --git a/libweston/desktop/surface.c b/libweston/desktop/surface.c
+index 8ca6256e6..9a24397f6 100644
+--- a/libweston/desktop/surface.c
++++ b/libweston/desktop/surface.c
+@@ -829,6 +829,20 @@ weston_desktop_surface_make_label(struct weston_desktop_surface *surface)
+ 	return label;
+ }
+ 
++WL_EXPORT void
++weston_desktop_surface_set_position(struct weston_desktop_surface *surface,
++				    int32_t x, int32_t y)
++{
++	struct weston_desktop_view *view;
++	struct weston_coord_global pos;
++
++	pos.c = weston_coord(x, y);
++	wl_list_for_each(view, &surface->view_list, link) {
++		weston_view_set_position(view->view, pos);
++		view->view->has_position = true;
++	}
++}
++
+ void
+ weston_desktop_surface_set_title(struct weston_desktop_surface *surface,
+ 				 const char *title)
+diff --git a/libweston/desktop/xdg-shell.c b/libweston/desktop/xdg-shell.c
+index e02d8b51d..58c496843 100644
+--- a/libweston/desktop/xdg-shell.c
++++ b/libweston/desktop/xdg-shell.c
+@@ -1795,6 +1795,20 @@ weston_desktop_xdg_surface_protocol_set_window_geometry(struct wl_client *wl_cli
+ 	if (!weston_desktop_xdg_surface_check_role(surface))
+ 		return;
+ 
++	/* HACK: zero-sized geometry sets window position */
++	if (!width && !height) {
++		/* Only a toplevel has the state we read here. */
++		if (surface->role == WESTON_DESKTOP_XDG_SURFACE_ROLE_TOPLEVEL) {
++			struct weston_desktop_xdg_toplevel *toplevel =
++				(struct weston_desktop_xdg_toplevel *) surface;
++
++			if (!toplevel->current.state.fullscreen &&
++			    !toplevel->current.state.maximized)
++				weston_desktop_surface_set_position(dsurface, x, y);
++		}
++		return;
++	}
++
+ 	surface->has_next_geometry = true;
+ 	surface->next_geometry.x = x;
+ 	surface->next_geometry.y = y;

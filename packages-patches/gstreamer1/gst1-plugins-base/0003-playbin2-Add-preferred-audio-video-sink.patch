@@ -1,0 +1,88 @@
+From 5e19586a4d4f7c69a957f5afa9e718c2ee0d2874 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 22:28:26 +0800
+Subject: [PATCH] playbin2: Add preferred audio/video sink
+
+Use env "PLAYBIN2_PREFERRED_VIDEOSINK" and "PLAYBIN2_PREFERRED_AUDIOSINK"
+to prioritize preferred sinks.
+
+Duplicate the environment strings and free them in finalize() to avoid
+dangling pointers if the environment is modified, and ignore empty values.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ gst/playback/gstplaybin2.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/gst/playback/gstplaybin2.c b/gst/playback/gstplaybin2.c
+index 3c963e4..5fab787 100644
+--- a/gst/playback/gstplaybin2.c
++++ b/gst/playback/gstplaybin2.c
+@@ -468,6 +468,9 @@ struct _GstPlayBin
+   GList *contexts;
+ 
+   gboolean is_live;
++
++  gchar *apreferred;
++  gchar *vpreferred;
+ };
+ 
+ struct _GstPlayBinClass
+@@ -1578,6 +1581,9 @@ gst_play_bin_init (GstPlayBin * playbin)
+ 
+   playbin->multiview_mode = GST_VIDEO_MULTIVIEW_FRAME_PACKING_NONE;
+   playbin->multiview_flags = GST_VIDEO_MULTIVIEW_FLAGS_NONE;
++
++  playbin->apreferred = g_strdup (g_getenv ("PLAYBIN2_PREFERRED_AUDIOSINK"));
++  playbin->vpreferred = g_strdup (g_getenv ("PLAYBIN2_PREFERRED_VIDEOSINK"));
+ }
+ 
+ static void
+@@ -1638,6 +1644,8 @@ gst_play_bin_finalize (GObject * object)
+   g_mutex_clear (&playbin->dyn_lock);
+   g_mutex_clear (&playbin->elements_lock);
+ 
++  g_free (playbin->apreferred);
++  g_free (playbin->vpreferred);
+   playbin->is_live = FALSE;
+ 
+   G_OBJECT_CLASS (parent_class)->finalize (object);
+@@ -4734,6 +4742,7 @@ autoplug_select_cb (GstElement * decodebin, GstPad * pad,
+   GSequence *ave_seq = NULL;
+   GSequenceIter *seq_iter;
+   gboolean created_sink = FALSE;
++  const gchar *preferred = NULL;
+ 
+   playbin = group->playbin;
+ 
+@@ -4796,6 +4805,29 @@ autoplug_select_cb (GstElement * decodebin, GstPad * pad,
+       ave_list = g_list_prepend (ave_list, NULL);
+     }
+ 
++    if (isaudiodec)
++      preferred = playbin->apreferred;
++    else if (isvideodec)
++      preferred = playbin->vpreferred;
++
++    if (preferred && preferred[0]) {
++      for (l = ave_list; l; l = l->next) {
++        ave = (GstAVElement *) l->data;
++
++        if (ave && ave->sink &&
++            !strcmp (preferred, GST_OBJECT_NAME (ave->sink))) {
++          GST_DEBUG_OBJECT (playbin,
++              "Preferred sink '%s' for decoder '%s'",
++              gst_plugin_feature_get_name (GST_PLUGIN_FEATURE (ave->sink)),
++              gst_plugin_feature_get_name (GST_PLUGIN_FEATURE (factory)));
++
++          ave_list = g_list_delete_link (ave_list, l);
++          ave_list = g_list_prepend (ave_list, ave);
++          break;
++        }
++      }
++    }
++
+     /* if it is a decoder and we don't have a fixed sink, then find out
+      * the matching audio/video sink from GstAVElements list */
+     for (l = ave_list; l; l = l->next) {

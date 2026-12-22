@@ -1,0 +1,90 @@
+From 2b03eca804c923c9d39c1500c5cd7ef2dc9349e2 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 26 Jun 2024 15:59:22 +0800
+Subject: [PATCH] input: Fix pointer clamp fallback and support output wrapping
+
+Ensure a valid fallback output when clamping pointer coordinates
+outside all outputs, and support experimental pointer wrapping between
+adjacent outputs via WESTON_WRAP_POINTER.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/input.c | 52 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/libweston/input.c b/libweston/input.c
+index f330cf941..0420526f5 100644
+--- a/libweston/input.c
++++ b/libweston/input.c
+@@ -504,6 +504,7 @@ weston_pointer_clamp(struct weston_pointer *pointer, struct weston_coord_global
+ {
+ 	struct weston_compositor *ec = pointer->seat->compositor;
+ 	struct weston_output *output, *prev = NULL;
++	struct weston_output *first = NULL, *last = NULL;
+ 	int valid = 0;
+ 
+ 	wl_list_for_each(output, &ec->output_list, link) {
+@@ -513,11 +514,62 @@ weston_pointer_clamp(struct weston_pointer *pointer, struct weston_coord_global
+ 			valid = 1;
+ 		if (weston_output_contains_coord(output, pointer->pos))
+ 			prev = output;
++		if (!first)
++			first = output;
++		last = output;
++	}
++
++	/* HACK: Experimental pointer wrapping between outputs */
++	{
++		static int wrap_pointer = -1;
++		if (wrap_pointer < 0)
++			wrap_pointer = getenv("WESTON_WRAP_POINTER") != NULL;
++
++		if (!valid && prev && first && last && wrap_pointer) {
++			const double quantum = 1.0 / 1024.0;
++			int top, bottom, left, right;
++
++			/* Determine wrap direction based on output flow */
++			if (ec->output_flow == WESTON_OUTPUT_FLOW_HORIZONTAL) {
++				if (pos.c.x >= last->pos.c.x + last->width)
++					prev = first;
++				else if (pos.c.x < first->pos.c.x)
++					prev = last;
++			} else if (ec->output_flow == WESTON_OUTPUT_FLOW_VERTICAL) {
++				if (pos.c.y >= last->pos.c.y + last->height)
++					prev = first;
++				else if (pos.c.y < first->pos.c.y)
++					prev = last;
++			}
++
++			/* Wrap pointer coordinates into target output's half-open region */
++			top = prev->pos.c.y;
++			bottom = top + prev->height;
++			left = prev->pos.c.x;
++			right = left + prev->width;
++
++			if (pos.c.x < left)
++				pos.c.x = right - quantum;
++			else if (pos.c.x >= right)
++				pos.c.x = left;
++
++			if (pos.c.y < top)
++				pos.c.y = bottom - quantum;
++			else if (pos.c.y >= bottom)
++				pos.c.y = top;
++
++			/* Return wrapped position without further clamping */
++			return pos;
++		}
+ 	}
+ 
+ 	if (!prev)
+ 		prev = pointer->seat->output;
+ 
++	/* Use first output as final fallback */
++	if (!prev)
++		prev = first;
++
+ 	if (prev && !valid)
+ 		pos = weston_pointer_clamp_for_output(pointer, prev, pos);
+ 

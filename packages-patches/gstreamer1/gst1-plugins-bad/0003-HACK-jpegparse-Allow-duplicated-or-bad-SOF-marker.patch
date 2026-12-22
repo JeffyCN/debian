@@ -1,0 +1,39 @@
+From 83648930826d776cc86558c4fee8ea8e6b97b55d Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:31:36 +0800
+Subject: [PATCH] HACK: jpegparse: Allow duplicated or bad SOF marker
+
+Warn about duplicated SOF markers instead of erroring out.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ gst/jpegformat/gstjpegparse.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/gst/jpegformat/gstjpegparse.c b/gst/jpegformat/gstjpegparse.c
+index 251bf4e..d98379e 100644
+--- a/gst/jpegformat/gstjpegparse.c
++++ b/gst/jpegformat/gstjpegparse.c
+@@ -1261,8 +1261,10 @@ gst_jpeg_parse_handle_frame (GstBaseParse * bparse, GstBaseParseFrame * frame,
+         /* SOFn segments */
+         if (marker >= GST_JPEG_MARKER_SOF_MIN &&
+             marker <= GST_JPEG_MARKER_SOF_MAX) {
+-          if (!valid_state (parse->state, GST_JPEG_PARSER_STATE_GOT_SOF)
+-              && gst_jpeg_parse_sof (parse, &seg)) {
++          if (valid_state (parse->state, GST_JPEG_PARSER_STATE_GOT_SOF)) {
++            GST_ELEMENT_WARNING (parse, STREAM, FORMAT,
++                ("Invalid data"), ("Duplicated SOF marker"));
++          } else if (gst_jpeg_parse_sof (parse, &seg)) {
+             gint8 sof;
+ 
+             parse->state |= GST_JPEG_PARSER_STATE_GOT_SOF;
+@@ -1273,7 +1275,7 @@ gst_jpeg_parse_handle_frame (GstBaseParse * bparse, GstBaseParseFrame * frame,
+             }
+           } else {
+             GST_ELEMENT_ERROR (parse, STREAM, FORMAT,
+-                ("Invalid data"), ("Duplicated or bad SOF marker"));
++                ("Invalid data"), ("Bad SOF marker"));
+             gst_buffer_unmap (frame->buffer, &mapinfo);
+             gst_jpeg_parse_reset (parse);
+             return GST_FLOW_ERROR;

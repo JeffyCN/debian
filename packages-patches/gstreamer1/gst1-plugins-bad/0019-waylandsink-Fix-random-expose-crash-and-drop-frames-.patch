@@ -1,0 +1,45 @@
+From 8bffae4fb0dee0f2997982affc0784589bbfd8c3 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:36:41 +0800
+Subject: [PATCH] waylandsink: Fix random expose crash and drop frames before
+ window size
+
+Guard against NULL self->window on expose and drop frames with
+GST_BASE_SINK_FLOW_DROPPED when the window has no size set yet.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ ext/wayland/gstwaylandsink.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/ext/wayland/gstwaylandsink.c b/ext/wayland/gstwaylandsink.c
+index a76f155..ad51e3f 100644
+--- a/ext/wayland/gstwaylandsink.c
++++ b/ext/wayland/gstwaylandsink.c
+@@ -1215,10 +1215,16 @@ render:
+ 
+ no_window_size:
+   {
++    /* HACK: Drop frame when window not ready */
++#if 0
+     GST_ELEMENT_ERROR (self, RESOURCE, WRITE,
+         ("Window has no size set"),
+         ("Make sure you set the size after calling set_window_handle"));
+     ret = GST_FLOW_ERROR;
++#else
++    GST_WARNING_OBJECT (self, "Window has no size set");
++    ret = GST_BASE_SINK_FLOW_DROPPED;
++#endif
+     goto done;
+   }
+ no_buffer:
+@@ -1350,7 +1356,7 @@ gst_wayland_sink_expose (GstVideoOverlay * overlay)
+   GST_DEBUG_OBJECT (self, "expose");
+ 
+   g_mutex_lock (&self->render_lock);
+-  if (self->last_buffer) {
++  if (self->window && self->last_buffer) {
+     GST_DEBUG_OBJECT (self, "redrawing last buffer");
+     render_last_buffer (self, TRUE);
+   }

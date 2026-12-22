@@ -1,0 +1,398 @@
+From b5e2d664ab6cbaeda7ee16224a1ab00df81fa74e Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 22:34:27 +0800
+Subject: [PATCH] video: Add P210_10LE format and plumbing
+
+Add the P210_10LE (2-plane 4:2:2, 10 bits in 16-bit LE words) raw video
+format and wire it through video-info-dma, GL format/colorconvert/memory,
+and DRM dumb allocator.
+
+Fix critical bugs:
+- Update GST_VIDEO_FORMAT_LAST to (GST_VIDEO_FORMAT_P210_10LE + 1) so
+  gst_buffer_add_video_meta() accepts P210_10LE.
+- Add missing GST_VIDEO_FORMAT_P210_10LE cases in gsteglimage.c and
+  video-converter.c.
+- Guard width <= 0 in unpack_P210_10LE() and pack_P210_10LE() against
+  out-of-bounds access when width == 0 and x is odd.
+- Provide DRM_FORMAT_P210 fallback macros for older headers.
+- Drop the redundant gstudmabufallocator.c hunk (already handled by
+  upstream 1.28.10).
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ gst-libs/gst/allocators/gstdrmdumb.c |   6 ++
+ gst-libs/gst/gl/egl/gsteglimage.c    |   1 +
+ gst-libs/gst/gl/gstglcolorconvert.c  |   4 +-
+ gst-libs/gst/gl/gstglcolorconvert.h  |   2 +-
+ gst-libs/gst/gl/gstglformat.c        |   2 +
+ gst-libs/gst/gl/gstglmemory.h        |   2 +-
+ gst-libs/gst/video/video-converter.c |   1 +
+ gst-libs/gst/video/video-format.c    | 125 +++++++++++++++++++++++++++
+ gst-libs/gst/video/video-format.h    |  16 +++-
+ gst-libs/gst/video/video-info-dma.c  |   5 ++
+ gst-libs/gst/video/video-info.c      |   7 ++
+ 11 files changed, 165 insertions(+), 6 deletions(-)
+
+diff --git a/gst-libs/gst/allocators/gstdrmdumb.c b/gst-libs/gst/allocators/gstdrmdumb.c
+index 4d3898b..a9773e1 100644
+--- a/gst-libs/gst/allocators/gstdrmdumb.c
++++ b/gst-libs/gst/allocators/gstdrmdumb.c
+@@ -50,6 +50,10 @@
+ #include <drm.h>
+ #include <drm_fourcc.h>
+ #include <xf86drm.h>
++
++#ifndef DRM_FORMAT_P210
++#define DRM_FORMAT_P210 fourcc_code('P', '2', '1', '0')
++#endif
+ #endif
+ 
+ #define GST_CAT_DEFAULT drmdumballocator_debug
+@@ -196,6 +200,7 @@ gst_drm_height_from_drm (guint32 drmfmt, guint32 height)
+       break;
+     case DRM_FORMAT_NV16:
+     case DRM_FORMAT_NV61:
++    case DRM_FORMAT_P210:
+       ret = height * 2;
+       break;
+     case DRM_FORMAT_NV24:
+@@ -229,6 +234,7 @@ gst_drm_bpp_from_drm (guint32 drm_fourcc)
+       bpp = 10;
+       break;
+     case DRM_FORMAT_P010:
++    case DRM_FORMAT_P210:
+       bpp = 16;
+       break;
+     case DRM_FORMAT_UYVY:
+diff --git a/gst-libs/gst/gl/egl/gsteglimage.c b/gst-libs/gst/gl/egl/gsteglimage.c
+index b97b9ca..632aed0 100644
+--- a/gst-libs/gst/gl/egl/gsteglimage.c
++++ b/gst-libs/gst/gl/egl/gsteglimage.c
+@@ -585,6 +585,7 @@ _drm_rgba_fourcc_from_format (GstVideoFormat format, int plane,
+       return DRM_FORMAT_RGBA1010102;
+ 
+     case GST_VIDEO_FORMAT_P010_10LE:
++    case GST_VIDEO_FORMAT_P210_10LE:
+     case GST_VIDEO_FORMAT_P012_LE:
+     case GST_VIDEO_FORMAT_P016_LE:
+       *out_format = plane == 0 ? GST_GL_R16 : GST_GL_RG16;
+diff --git a/gst-libs/gst/gl/gstglcolorconvert.c b/gst-libs/gst/gl/gstglcolorconvert.c
+index fdba034..ff8d401 100644
+--- a/gst-libs/gst/gl/gstglcolorconvert.c
++++ b/gst-libs/gst/gl/gstglcolorconvert.c
+@@ -1688,7 +1688,8 @@ _init_supported_formats (GstGLContext * context, gboolean output,
+   if (!context || (gst_gl_format_is_supported (context, GST_GL_R16) &&
+           gst_gl_format_is_supported (context, GST_GL_RG16))) {
+ #if G_BYTE_ORDER == G_LITTLE_ENDIAN
+-    _append_value_string_list (supported_formats, "P010_10LE", "P012_LE",
++    _append_value_string_list (supported_formats, "P010_10LE", "P210_10LE",
++        "P012_LE",
+         "P016_LE", NULL);
+ #else
+     _append_value_string_list (supported_formats, "P010_10BE", "P012_BE",
+@@ -2572,6 +2573,7 @@ _YUV_to_RGB (GstGLColorConvert * convert)
+       case GST_VIDEO_FORMAT_NV61:
+       case GST_VIDEO_FORMAT_P010_10LE:
+       case GST_VIDEO_FORMAT_P010_10BE:
++      case GST_VIDEO_FORMAT_P210_10LE:
+       case GST_VIDEO_FORMAT_P012_LE:
+       case GST_VIDEO_FORMAT_P012_BE:
+       case GST_VIDEO_FORMAT_P016_LE:
+diff --git a/gst-libs/gst/gl/gstglcolorconvert.h b/gst-libs/gst/gl/gstglcolorconvert.h
+index 79d695e..71accd4 100644
+--- a/gst-libs/gst/gl/gstglcolorconvert.h
++++ b/gst-libs/gst/gl/gstglcolorconvert.h
+@@ -88,7 +88,7 @@ struct _GstGLColorConvertClass
+  */
+ #if G_BYTE_ORDER == G_LITTLE_ENDIAN
+ #define GST_GL_COLOR_CONVERT_EXT_FORMATS \
+-    ", RGBA64_LE, BGR10A2_LE, RGB10A2_LE, BGR10x2_LE, RGB10x2_LE, P010_10LE, P012_LE, P016_LE, Y212_LE, Y412_LE" \
++    ", RGBA64_LE, BGR10A2_LE, RGB10A2_LE, BGR10x2_LE, RGB10x2_LE, P010_10LE, P210_10LE, P012_LE, P016_LE, Y212_LE, Y412_LE" \
+     ", A444_16LE, A422_16LE, A420_16LE, A444_12LE, A422_12LE, A420_12LE, A420_10LE" \
+     ", A422_10LE, A444_10LE, I420_12LE, I420_10LE, I422_10LE, I422_12LE, Y444_16LE, Y444_12LE, Y444_10LE"
+ #else
+diff --git a/gst-libs/gst/gl/gstglformat.c b/gst-libs/gst/gl/gstglformat.c
+index 96f88b1..b21c698 100644
+--- a/gst-libs/gst/gl/gstglformat.c
++++ b/gst-libs/gst/gl/gstglformat.c
+@@ -223,6 +223,7 @@ gst_gl_format_from_video_info (GstGLContext * context,
+       return GST_GL_RGB10_A2;
+     case GST_VIDEO_FORMAT_P010_10LE:
+     case GST_VIDEO_FORMAT_P010_10BE:
++    case GST_VIDEO_FORMAT_P210_10LE:
+     case GST_VIDEO_FORMAT_P012_LE:
+     case GST_VIDEO_FORMAT_P012_BE:
+     case GST_VIDEO_FORMAT_P016_LE:
+@@ -596,6 +597,7 @@ gst_gl_video_format_swizzle (GstVideoFormat video_format, int *swizzle)
+     case GST_VIDEO_FORMAT_NV24:
+     case GST_VIDEO_FORMAT_P010_10LE:
+     case GST_VIDEO_FORMAT_P010_10BE:
++    case GST_VIDEO_FORMAT_P210_10LE:
+     case GST_VIDEO_FORMAT_P012_LE:
+     case GST_VIDEO_FORMAT_P012_BE:
+     case GST_VIDEO_FORMAT_P016_LE:
+diff --git a/gst-libs/gst/gl/gstglmemory.h b/gst-libs/gst/gl/gstglmemory.h
+index 5306a5a..f538b5e 100644
+--- a/gst-libs/gst/gl/gstglmemory.h
++++ b/gst-libs/gst/gl/gstglmemory.h
+@@ -50,7 +50,7 @@ GType gst_gl_memory_allocator_get_type(void);
+  */
+ #if G_BYTE_ORDER == G_LITTLE_ENDIAN
+ #define GST_GL_MEMORY_VIDEO_EXT_FORMATS \
+-    ", RGBA64_LE, BGR10A2_LE, RGB10A2_LE, BGR10x2_LE, RGB10x2_LE, P010_10LE, P012_LE, P016_LE, Y212_LE, Y412_LE" \
++    ", RGBA64_LE, BGR10A2_LE, RGB10A2_LE, BGR10x2_LE, RGB10x2_LE, P010_10LE, P210_10LE, P012_LE, P016_LE, Y212_LE, Y412_LE" \
+     ", A444_16LE, A422_16LE, A420_16LE, A444_12LE, A422_12LE, A420_12LE, A420_10LE" \
+     ", A422_10LE, A444_10LE, I420_12LE, I420_10LE, I422_10LE, I422_12LE, Y444_10LE, Y444_12LE, Y444_16LE"
+ #else
+diff --git a/gst-libs/gst/video/video-converter.c b/gst-libs/gst/video/video-converter.c
+index bced535..a37d15d 100644
+--- a/gst-libs/gst/video/video-converter.c
++++ b/gst-libs/gst/video/video-converter.c
+@@ -7934,6 +7934,7 @@ get_scale_format (GstVideoFormat format, gint plane)
+     case GST_VIDEO_FORMAT_A420_16LE:
+     case GST_VIDEO_FORMAT_P010_10BE:
+     case GST_VIDEO_FORMAT_P010_10LE:
++    case GST_VIDEO_FORMAT_P210_10LE:
+     case GST_VIDEO_FORMAT_GRAY10_LE16:
+     case GST_VIDEO_FORMAT_GRAY10_LE32:
+     case GST_VIDEO_FORMAT_NV12_10LE32:
+diff --git a/gst-libs/gst/video/video-format.c b/gst-libs/gst/video/video-format.c
+index ee00ba7..c36af22 100644
+--- a/gst-libs/gst/video/video-format.c
++++ b/gst-libs/gst/video/video-format.c
+@@ -5220,6 +5220,129 @@ pack_P010_10LE (const GstVideoFormatInfo * info, GstVideoPackFlags flags,
+   }
+ }
+ 
++#define PACK_P210_10LE GST_VIDEO_FORMAT_AYUV64, unpack_P210_10LE, 1, pack_P210_10LE
++static void
++unpack_P210_10LE (const GstVideoFormatInfo * info, GstVideoPackFlags flags,
++    gpointer dest, const gpointer data[GST_VIDEO_MAX_PLANES],
++    const gint stride[GST_VIDEO_MAX_PLANES], gint x, gint y, gint width)
++{
++  int i;
++  /* 4:2:2: chroma is present on every line */
++  gint uv = y;
++  const guint16 *restrict sy = GET_PLANE_LINE (0, y);
++  const guint16 *restrict suv = GET_PLANE_LINE (1, uv);
++  guint16 *restrict d = dest, Y0, Y1, U, V;
++
++  if (width <= 0)
++    return;
++
++  sy += x;
++  suv += (x & ~1);
++
++  if (x & 1) {
++    Y0 = GST_READ_UINT16_LE (sy);
++    U = GST_READ_UINT16_LE (suv);
++    V = GST_READ_UINT16_LE (suv + 1);
++
++    if (!(flags & GST_VIDEO_PACK_FLAG_TRUNCATE_RANGE)) {
++      Y0 |= (Y0 >> 10);
++      U |= (U >> 10);
++      V |= (V >> 10);
++    }
++
++    d[0] = 0xffff;
++    d[1] = Y0;
++    d[2] = U;
++    d[3] = V;
++    width--;
++    d += 4;
++    sy += 1;
++    suv += 2;
++  }
++
++  for (i = 0; i < width / 2; i++) {
++    Y0 = GST_READ_UINT16_LE (sy + 2 * i);
++    Y1 = GST_READ_UINT16_LE (sy + 2 * i + 1);
++    U = GST_READ_UINT16_LE (suv + 2 * i);
++    V = GST_READ_UINT16_LE (suv + 2 * i + 1);
++
++    if (!(flags & GST_VIDEO_PACK_FLAG_TRUNCATE_RANGE)) {
++      Y0 |= (Y0 >> 10);
++      Y1 |= (Y1 >> 10);
++      U |= (U >> 10);
++      V |= (V >> 10);
++    }
++
++    d[i * 8 + 0] = 0xffff;
++    d[i * 8 + 1] = Y0;
++    d[i * 8 + 2] = U;
++    d[i * 8 + 3] = V;
++    d[i * 8 + 4] = 0xffff;
++    d[i * 8 + 5] = Y1;
++    d[i * 8 + 6] = U;
++    d[i * 8 + 7] = V;
++  }
++
++  if (width & 1) {
++    gint i = width - 1;
++
++    Y0 = GST_READ_UINT16_LE (sy + i);
++    U = GST_READ_UINT16_LE (suv + i);
++    V = GST_READ_UINT16_LE (suv + i + 1);
++
++    if (!(flags & GST_VIDEO_PACK_FLAG_TRUNCATE_RANGE)) {
++      Y0 |= (Y0 >> 10);
++      U |= (U >> 10);
++      V |= (V >> 10);
++    }
++
++    d[i * 4 + 0] = 0xffff;
++    d[i * 4 + 1] = Y0;
++    d[i * 4 + 2] = U;
++    d[i * 4 + 3] = V;
++  }
++}
++
++static void
++pack_P210_10LE (const GstVideoFormatInfo * info, GstVideoPackFlags flags,
++    const gpointer src, gint sstride, gpointer data[GST_VIDEO_MAX_PLANES],
++    const gint stride[GST_VIDEO_MAX_PLANES], GstVideoChromaSite chroma_site,
++    gint y, gint width)
++{
++  int i;
++  guint16 *restrict dy = GET_PLANE_LINE (0, y);
++  guint16 *restrict duv = GET_PLANE_LINE (1, y);
++  guint16 Y0, Y1, U, V;
++  const guint16 *restrict s = src;
++
++  if (width <= 0)
++    return;
++
++  /* 4:2:2: both planes are written on every line */
++  for (i = 0; i < width / 2; i++) {
++    Y0 = s[i * 8 + 1] & 0xffc0;
++    Y1 = s[i * 8 + 5] & 0xffc0;
++    U = s[i * 8 + 2] & 0xffc0;
++    V = s[i * 8 + 3] & 0xffc0;
++
++    GST_WRITE_UINT16_LE (dy + i * 2 + 0, Y0);
++    GST_WRITE_UINT16_LE (dy + i * 2 + 1, Y1);
++    GST_WRITE_UINT16_LE (duv + i * 2 + 0, U);
++    GST_WRITE_UINT16_LE (duv + i * 2 + 1, V);
++  }
++  if (width & 1) {
++    gint i = width - 1;
++
++    Y0 = s[i * 4 + 1] & 0xffc0;
++    U = s[i * 4 + 2] & 0xffc0;
++    V = s[i * 4 + 3] & 0xffc0;
++
++    GST_WRITE_UINT16_LE (dy + i, Y0);
++    GST_WRITE_UINT16_LE (duv + i + 0, U);
++    GST_WRITE_UINT16_LE (duv + i + 1, V);
++  }
++}
++
+ #define PACK_GRAY10_LE16 GST_VIDEO_FORMAT_AYUV64, unpack_GRAY10_LE16, 1, pack_GRAY10_LE16
+ static void
+ unpack_GRAY10_LE16 (const GstVideoFormatInfo * info, GstVideoPackFlags flags,
+@@ -8269,6 +8392,8 @@ static const VideoFormat formats[] = {
+       PLANE0, OFFS0, SUB4444, PACK_BGR10A2_LE),
+   MAKE_RGB_LE_FORMAT (RGB10x2_LE, "raw video", DPTH10_10_10, PSTR444,
+       PLANE0, OFFS0, SUB4444, PACK_RGB10A2_LE),
++  MAKE_YUV_LE_FORMAT (P210_10LE, "raw video", 0x00000000, DPTH10_10_10_HI,
++      PSTR244, PLANE011, OFFS001, SUB422, PACK_P210_10LE),
+ };
+ 
+ G_GNUC_END_IGNORE_DEPRECATIONS;
+diff --git a/gst-libs/gst/video/video-format.h b/gst-libs/gst/video/video-format.h
+index 975516d..7c44f28 100644
+--- a/gst-libs/gst/video/video-format.h
++++ b/gst-libs/gst/video/video-format.h
+@@ -177,6 +177,7 @@ G_BEGIN_DECLS
+  * @GST_VIDEO_FORMAT_NV16_10LE40: Fully packed variant of NV16_10LE32 (Since: 1.28)
+  * @GST_VIDEO_FORMAT_BGR10x2_LE: packed 4:4:4 RGB (B-G-R-x), 10 bits for R/G/B channel and MSB 2 bits for padding (Since: 1.28)
+  * @GST_VIDEO_FORMAT_RGB10x2_LE: packed 4:4:4 RGB (R-G-B-x), 10 bits for R/G/B channel and MSB 2 bits for padding (Since: 1.28)
++ * @GST_VIDEO_FORMAT_P210_10LE: planar 4:2:2 YUV with interleaved UV plane, 10 bits per channel (Since: 1.28)
+  *
+  * Enum value describing the most common video formats.
+  *
+@@ -701,6 +702,15 @@ typedef enum {
+    */
+   GST_VIDEO_FORMAT_RGB10x2_LE,
+ 
++  /**
++   * GST_VIDEO_FORMAT_P210_10LE:
++   *
++   * planar 4:2:2 YUV with interleaved UV plane, 10 bits per channel
++   *
++   * Since: 1.28
++   */
++  GST_VIDEO_FORMAT_P210_10LE,
++
+   /* Update GST_VIDEO_FORMAT_LAST below when adding more formats here */
+ } GstVideoFormat;
+ 
+@@ -711,7 +721,7 @@ typedef enum {
+  *
+  * Since: 1.26
+  */
+-#define GST_VIDEO_FORMAT_LAST (GST_VIDEO_FORMAT_RGB10x2_LE + 1)
++#define GST_VIDEO_FORMAT_LAST (GST_VIDEO_FORMAT_P210_10LE + 1)
+ 
+ #define GST_VIDEO_MAX_PLANES 4
+ #define GST_VIDEO_MAX_COMPONENTS 4
+@@ -1192,7 +1202,7 @@ gconstpointer  gst_video_format_get_palette          (GstVideoFormat format, gsi
+     "P012_BE, P012_LE, Y444_10BE, GBR_10BE, Y444_10LE, GBR_10LE, r210, " \
+     "BGR10x2_LE, RGB10x2_LE, I422_10BE, I422_10LE, NV16_10LE40, NV16_10LE32, " \
+     "Y210, UYVP, v210, I420_10BE, I420_10LE, P010_10BE, MT2110R, MT2110T, " \
+-    "NV12_10BE_8L128, NV12_10LE40_4L4, P010_10LE, NV12_10LE40, NV12_10LE32, " \
++    "NV12_10BE_8L128, NV12_10LE40_4L4, P010_10LE, P210_10LE, NV12_10LE40, NV12_10LE32, " \
+     "Y444, BGRP, GBR, RGBP, NV24, v308, IYU2, RGBx, xRGB, BGRx, xBGR, RGB, " \
+     "BGR, Y42B, NV16, NV61, YUY2, YVYU, UYVY, VYUY, I420, YV12, NV12, NV21, " \
+     "NV12_16L32S, NV12_32L32, NV12_4L4, NV12_64Z32, NV12_8L128, Y41B, IYU1, " \
+@@ -1211,7 +1221,7 @@ gconstpointer  gst_video_format_get_palette          (GstVideoFormat format, gsi
+     "GBR_12BE, I422_12LE, I422_12BE, Y212_LE, Y212_BE, I420_12LE, I420_12BE, " \
+     "P012_LE, P012_BE, Y444_10LE, GBR_10LE, Y444_10BE, GBR_10BE, BGR10x2_LE, " \
+     "RGB10x2_LE, r210, I422_10LE, I422_10BE, NV16_10LE40, NV16_10LE32, Y210, " \
+-    "UYVP, v210, I420_10LE, I420_10BE, P010_10LE, NV12_10LE40, NV12_10LE32, " \
++    "UYVP, v210, I420_10LE, I420_10BE, P010_10LE, P210_10LE, NV12_10LE40, NV12_10LE32, " \
+     "P010_10BE, MT2110R, MT2110T, NV12_10BE_8L128, NV12_10LE40_4L4, Y444, " \
+     "BGRP, GBR, RGBP, NV24, v308, IYU2, RGBx, xRGB, BGRx, xBGR, RGB, BGR, " \
+     "Y42B, NV16, NV61, YUY2, YVYU, UYVY, VYUY, I420, YV12, NV12, NV21, " \
+diff --git a/gst-libs/gst/video/video-info-dma.c b/gst-libs/gst/video/video-info-dma.c
+index 8e43c15..138a8fe 100644
+--- a/gst-libs/gst/video/video-info-dma.c
++++ b/gst-libs/gst/video/video-info-dma.c
+@@ -35,6 +35,10 @@
+ #include "video-info-dma.h"
+ #include "ext/drm_fourcc.h"
+ 
++#ifndef DRM_FORMAT_P210
++#define DRM_FORMAT_P210 fourcc_code('P', '2', '1', '0')
++#endif
++
+ #include <gst/allocators/gstdmabuf.h>
+ 
+ #ifndef GST_DISABLE_GST_DEBUG
+@@ -625,6 +629,7 @@ static const struct FormatMap
+   {GST_VIDEO_FORMAT_GRAY16_LE, DRM_FORMAT_R16, DRM_FORMAT_MOD_LINEAR},
+   {GST_VIDEO_FORMAT_GRAY16_BE, DRM_FORMAT_R16 | DRM_FORMAT_BIG_ENDIAN, DRM_FORMAT_MOD_LINEAR},
+   {GST_VIDEO_FORMAT_NV16_10LE40, DRM_FORMAT_NV20, DRM_FORMAT_MOD_LINEAR},
++  {GST_VIDEO_FORMAT_P210_10LE, DRM_FORMAT_P210, DRM_FORMAT_MOD_LINEAR},
+   {GST_VIDEO_FORMAT_P016_LE, DRM_FORMAT_P016, DRM_FORMAT_MOD_LINEAR},
+   /* Keep the AFBC entries last: the gst-format lookups are first-match
+    * and must keep resolving to the linear fourccs. */
+diff --git a/gst-libs/gst/video/video-info.c b/gst-libs/gst/video/video-info.c
+index d9ae4fb..1239bcb 100644
+--- a/gst-libs/gst/video/video-info.c
++++ b/gst-libs/gst/video/video-info.c
+@@ -1293,6 +1293,13 @@ fill_planes (GstVideoInfo * info, gsize plane_size[GST_VIDEO_MAX_PLANES])
+       cr_h = GST_ROUND_UP_2 (height) / 2;
+       info->size = info->offset[1] + info->stride[0] * cr_h;
+       break;
++    case GST_VIDEO_FORMAT_P210_10LE:
++      info->stride[0] = GST_ROUND_UP_4 (width * 2);
++      info->stride[1] = info->stride[0];
++      info->offset[0] = 0;
++      info->offset[1] = info->stride[0] * height;
++      info->size = info->offset[1] + info->stride[0] * height;
++      break;
+     case GST_VIDEO_FORMAT_GRAY10_LE16:
+       info->stride[0] = GST_ROUND_UP_4 (width * 2);
+       info->offset[0] = 0;

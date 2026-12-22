@@ -1,0 +1,65 @@
+From d5417e4eebf4ef62c7507040f843a54d1355e79e Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 23 Mar 2021 22:34:54 +0800
+Subject: [PATCH] desktop-shell: Disable fullscreen black background by default
+
+Disable the forced black background for fullscreen views by default to
+reduce unnecessary compositing overhead. Set WESTON_FULLSCREEN_BLACK_BACKGROUND
+environment variable to enable it.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ desktop-shell/shell.c | 25 +++++++++++++++----------
+ 1 file changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/desktop-shell/shell.c b/desktop-shell/shell.c
+index fff195f35..a42092d9f 100644
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -1706,22 +1706,25 @@ shell_set_view_fullscreen(struct shell_surface *shsurf)
+ 
+ 	output = shsurf->fullscreen_output->output;
+ 
+-	struct weston_curtain_params curtain_params = {
+-		.r = 0.0, .g = 0.0, .b = 0.0, .a = 1.0,
+-		.pos = output->pos,
+-		.width = output->width, .height = output->height,
+-		.surface_committed = black_surface_committed,
+-		.surface_private = shsurf->view,
+-		.capture_input = true,
+-	};
+-
+ 	assert(weston_desktop_surface_get_fullscreen(shsurf->desktop_surface));
+ 
+ 	weston_view_move_to_layer(shsurf->view,
+ 				  &shsurf->shell->fullscreen_layer.view_list);
+ 	weston_shell_utils_center_on_output(shsurf->view, output);
+ 
++	if (!getenv("WESTON_FULLSCREEN_BLACK_BACKGROUND"))
++		return;
++
+ 	if (!shsurf->fullscreen.black_view) {
++		struct weston_curtain_params curtain_params = {
++			.r = 0.0, .g = 0.0, .b = 0.0, .a = 1.0,
++			.pos = output->pos,
++			.width = output->width, .height = output->height,
++			.surface_committed = black_surface_committed,
++			.surface_private = shsurf->view,
++			.capture_input = true,
++		};
++
+ 		str_printf(&curtain_params.label, "black background surface for %s",
+ 			   surface->label);
+ 		shsurf->fullscreen.black_view =
+@@ -4238,7 +4241,9 @@ switcher_next(struct switcher *switcher)
+ 		weston_view_set_alpha(view, 1.0);
+ 
+ 	shsurf = get_shell_surface(switcher->current->surface);
+-	if (shsurf && weston_desktop_surface_get_fullscreen(shsurf->desktop_surface))
++	if (shsurf &&
++	    weston_desktop_surface_get_fullscreen(shsurf->desktop_surface) &&
++	    shsurf->fullscreen.black_view)
+ 		weston_view_set_alpha(shsurf->fullscreen.black_view->view, 1.0);
+ }
+ 

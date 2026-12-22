@@ -1,0 +1,70 @@
+From ff26b6e449b80aabf204842a4f24c00a32113e65 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 26 Jul 2023 10:01:33 +0800
+Subject: [PATCH] compositor: Allow lowering wl_output version via env
+
+Add WL_OUTPUT_VERSION environment variable to override wl_output
+protocol version, enabling workaround for older clients that require
+lower versions.
+
+See:
+https://bugs.chromium.org/p/chromium/issues/detail?id=1279574
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/compositor.c | 33 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index facdcae61..7c6f505a3 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -6919,6 +6919,8 @@ static void
+ weston_head_add_global(struct weston_head *head)
+ {
+ 	struct weston_head *tmp_head;
++	int version = 4;
++	const char *buf;
+ 
+ 	/* Avoid multiple globals to maintain a single panel and background */
+ 	wl_list_for_each(tmp_head, &head->output->head_list, output_link) {
+@@ -6926,8 +6928,37 @@ weston_head_add_global(struct weston_head *head)
+ 			return;
+ 	}
+ 
++
++	/* HACK: Allow lowering wl_output version for compatibility with old
++	 * clients. Set WL_OUTPUT_VERSION environment variable to override
++	 * the default version 4.
++	 * See:
++	 * https://bugs.chromium.org/p/chromium/issues/detail?id=1279574
++	 */
++	buf = getenv("WL_OUTPUT_VERSION");
++	if (buf && buf[0]) {
++		char *end = NULL;
++		long val;
++
++		errno = 0;
++		val = strtol(buf, &end, 10);
++		/* Keep the default when the value is not a number, and
++		 * clamp to the versions weston can actually speak. */
++		if (errno == 0 && end != buf && *end == '\0') {
++			if (val < 1)
++				version = 1;
++			else if (val > 4)
++				version = 4;
++			else
++				version = (int)val;
++		} else {
++			weston_log("invalid WL_OUTPUT_VERSION '%s', using %d\n",
++				   buf, version);
++		}
++	}
++
+ 	head->global = wl_global_create(head->compositor->wl_display,
+-					&wl_output_interface, 4,
++					&wl_output_interface, version,
+ 					head, bind_output);
+ }
+ 

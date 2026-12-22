@@ -1,0 +1,641 @@
+From 62447e15a967760d591675b1767706d1c1346c83 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:35:42 +0800
+Subject: [PATCH] kmssink: Aggregate CRTC plane caps and switch planes
+ dynamically
+
+Cache IN_FORMATS per plane and aggregate allowed caps across all CRTC
+planes, switch to a capable plane in set_caps() using scanout fourcc
+and modifier translation, guard modeset primary-plane ownership during
+adopt_plane(), and track tried_planes[32] for lock-safe runtime retry
+while preserving original can-scale and fullscreen state.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ sys/kms/gstkmssink.c | 517 +++++++++++++++++++++++++++++++++++++++++--
+ sys/kms/gstkmssink.h |   2 +
+ 2 files changed, 499 insertions(+), 20 deletions(-)
+
+diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
+index eac1b28..e6437e4 100644
+--- a/sys/kms/gstkmssink.c
++++ b/sys/kms/gstkmssink.c
+@@ -1411,15 +1411,52 @@ create_raw_caps (GstKMSSink * self, guint32 fourcc, drmModePlane * plane,
+   return caps;
+ }
+ 
++typedef struct
++{
++  drmModePlane *plane;
++  gboolean owned;
++  GArray *formats;
++  GArray *modifiers;
++} CachedPlaneCaps;
++
++/* Append the raw and dma-drm caps of one plane to caps and return the
++ * merged result. */
++static GstCaps *
++append_plane_caps (GstKMSSink * self, const CachedPlaneCaps * pinfo,
++    drmModeModeInfo * mode, drmModeRes * res, GstCaps * caps)
++{
++  int j;
++
++  for (j = 0; j < pinfo->plane->count_formats; j++) {
++    GstCaps *raw_caps, *dma_caps = NULL;
++
++    raw_caps = create_raw_caps (self, pinfo->plane->formats[j], pinfo->plane,
++        mode, res);
++    if (pinfo->formats)
++      dma_caps = create_dma_drm_caps (self, pinfo->plane->formats[j],
++          pinfo->formats, pinfo->modifiers, mode, res);
++
++    if (raw_caps)
++      caps = gst_caps_merge (caps, raw_caps);
++    if (dma_caps)
++      caps = gst_caps_merge (caps, dma_caps);
++  }
++
++  return caps;
++}
++
+ static gboolean
+ ensure_allowed_caps (GstKMSSink * self, drmModeConnector * conn,
+     drmModePlane * plane, drmModeRes * res)
+ {
+-  GstCaps *out_caps, *tmp_caps, *raw_caps, *dma_caps;
+-  GArray *all_formats = NULL, *all_modifiers = NULL;
+-  int i, j;
++  GstCaps *out_caps, *tmp_caps;
+   drmModeModeInfo *mode;
++  drmModePlaneRes *pres;
++  GArray *cached_planes;
++  CachedPlaneCaps first = { 0, };
+   gint count_modes;
++  guint p;
++  int i, j;
+ 
+   if (self->allowed_caps)
+     return TRUE;
+@@ -1428,17 +1465,57 @@ ensure_allowed_caps (GstKMSSink * self, drmModeConnector * conn,
+   if (!out_caps)
+     return FALSE;
+ 
+-  if (!self->has_prime_import || !get_all_formats_and_modifiers (self, plane,
+-          &all_formats, &all_modifiers)) {
+-    GST_INFO_OBJECT (self, "Not support prime import or fail to query "
+-        "the fourcc and modifier list, no DMA mode support.");
+-  }
++  if (!self->has_prime_import)
++    GST_INFO_OBJECT (self, "Not support prime import, no DMA mode support.");
+ 
+   if (conn && self->modesetting_enabled)
+     count_modes = conn->count_modes;
+   else
+     count_modes = 1;
+ 
++  cached_planes = g_array_new (FALSE, TRUE, sizeof (CachedPlaneCaps));
++
++  /* Query each eligible plane's IN_FORMATS blob once up front rather than
++   * repeating DRM ioctls for every display mode. */
++  first.plane = plane;
++  first.owned = FALSE;
++  if (self->has_prime_import && !get_all_formats_and_modifiers (self, plane,
++          &first.formats, &first.modifiers)) {
++    GST_INFO_OBJECT (self, "fail to query the fourcc and modifier list "
++        "of plane %d, no DMA mode support for it.", plane->plane_id);
++  }
++  g_array_append_val (cached_planes, first);
++
++  pres = drmModeGetPlaneResources (self->fd);
++  if (!pres) {
++    GST_WARNING_OBJECT (self, "could not list planes, aggregating only "
++        "the caps of plane %d", plane->plane_id);
++  } else {
++    for (j = 0; j < pres->count_planes; j++) {
++      drmModePlane *cur = drmModeGetPlane (self->fd, pres->planes[j]);
++      CachedPlaneCaps entry = { 0, };
++
++      if (!cur)
++        continue;
++
++      if (cur->plane_id == plane->plane_id ||
++          !(cur->possible_crtcs & (1 << self->pipe))) {
++        drmModeFreePlane (cur);
++        continue;
++      }
++
++      entry.plane = cur;
++      entry.owned = TRUE;
++      if (self->has_prime_import && !get_all_formats_and_modifiers (self, cur,
++              &entry.formats, &entry.modifiers)) {
++        GST_INFO_OBJECT (self, "fail to query the fourcc and modifier list "
++            "of plane %d, no DMA mode support for it.", cur->plane_id);
++      }
++      g_array_append_val (cached_planes, entry);
++    }
++    drmModeFreePlaneResources (pres);
++  }
++
+   for (i = 0; i < count_modes; i++) {
+     tmp_caps = gst_caps_new_empty ();
+ 
+@@ -1446,22 +1523,25 @@ ensure_allowed_caps (GstKMSSink * self, drmModeConnector * conn,
+     if (conn && self->modesetting_enabled)
+       mode = &conn->modes[i];
+ 
+-    for (j = 0; j < plane->count_formats; j++) {
+-      raw_caps = create_raw_caps (self, plane->formats[j], plane, mode, res);
+-      dma_caps = create_dma_drm_caps (self, plane->formats[j], all_formats,
+-          all_modifiers, mode, res);
+-
+-      if (raw_caps)
+-        tmp_caps = gst_caps_merge (tmp_caps, raw_caps);
+-      if (dma_caps)
+-        tmp_caps = gst_caps_merge (tmp_caps, dma_caps);
++    /* Aggregate the caps of every plane that can scan out on this crtc,
++     * starting with the initial start() plane so its formats stay preferred. */
++    for (p = 0; p < cached_planes->len; p++) {
++      const CachedPlaneCaps *entry =
++          &g_array_index (cached_planes, CachedPlaneCaps, p);
++      tmp_caps = append_plane_caps (self, entry, mode, res, tmp_caps);
+     }
+ 
+     out_caps = gst_caps_merge (out_caps, gst_caps_simplify (tmp_caps));
+   }
+ 
+-  g_clear_pointer (&all_formats, g_array_unref);
+-  g_clear_pointer (&all_modifiers, g_array_unref);
++  for (p = 0; p < cached_planes->len; p++) {
++    CachedPlaneCaps *entry = &g_array_index (cached_planes, CachedPlaneCaps, p);
++    if (entry->owned && entry->plane)
++      drmModeFreePlane (entry->plane);
++    g_clear_pointer (&entry->formats, g_array_unref);
++    g_clear_pointer (&entry->modifiers, g_array_unref);
++  }
++  g_array_unref (cached_planes);
+ 
+   if (gst_caps_is_empty (out_caps)) {
+     GST_DEBUG_OBJECT (self, "allowed caps is empty");
+@@ -1671,6 +1751,385 @@ out:
+   drmModeFreeObjectProperties (props);
+ }
+ 
++/* Buffer objects are added with the same fourcc and modifier translation
++ * as gst_kms_allocator_add_fb(), so the plane must be able to scan out
++ * that exact pair. */
++static guint32
++get_scanout_fourcc (GstVideoInfo * vinfo, guint64 drm_modifier,
++    guint64 * modifier, guint32 * fallback_fourcc)
++{
++  guint32 fmt = gst_drm_format_from_video (GST_VIDEO_INFO_FORMAT (vinfo));
++  gboolean is_afbc = (drm_modifier == DRM_AFBC_MODIFIER ||
++      GST_VIDEO_INFO_IS_AFBC (vinfo));
++  gboolean is_rfbc = (drm_modifier == DRM_RFBC_MODIFIER ||
++      GST_VIDEO_INFO_IS_RFBC (vinfo));
++
++  *modifier = DRM_FORMAT_MOD_LINEAR;
++  *fallback_fourcc = 0;
++
++  if (is_afbc || is_rfbc) {
++    *modifier = is_afbc ? DRM_AFBC_MODIFIER : DRM_RFBC_MODIFIER;
++    if (fmt == DRM_FORMAT_NV12) {
++      *fallback_fourcc = fmt;
++      return DRM_FORMAT_YUV420_8BIT;
++    }
++    /* gst_drm_format_from_video() maps NV12_10LE40 to NV15 */
++    if (fmt == DRM_FORMAT_NV15) {
++      *fallback_fourcc = fmt;
++      return DRM_FORMAT_YUV420_10BIT;
++    }
++    if (fmt == DRM_FORMAT_NV16) {
++      *fallback_fourcc = fmt;
++      return DRM_FORMAT_YUYV;
++    }
++  }
++
++  return fmt;
++}
++
++static gboolean
++plane_has_scanout_format (int fd, drmModePlane * plane, guint32 fourcc,
++    guint64 modifier)
++{
++  drmModeObjectPropertiesPtr props;
++  drmModePropertyBlobPtr blob;
++  struct drm_format_modifier_blob *header;
++  struct drm_format_modifier *modifiers;
++  guint32 *formats;
++  guint64 value = 0;
++  gboolean supported = FALSE;
++  gint i, j;
++
++  props = drmModeObjectGetProperties (fd, plane->plane_id,
++      DRM_MODE_OBJECT_PLANE);
++  if (props) {
++    for (i = 0; i < props->count_props && !value; i++) {
++      drmModePropertyPtr prop = drmModeGetProperty (fd, props->props[i]);
++
++      if (prop) {
++        if (!strcmp (prop->name, "IN_FORMATS"))
++          value = props->prop_values[i];
++        drmModeFreeProperty (prop);
++      }
++    }
++    drmModeFreeObjectProperties (props);
++  }
++
++  if (!value) {
++    /* No modifier blob: only linear buffers of the basic format list */
++    if (modifier != DRM_FORMAT_MOD_LINEAR)
++      return FALSE;
++    for (i = 0; i < plane->count_formats; i++) {
++      if (plane->formats[i] == fourcc)
++        return TRUE;
++    }
++    return FALSE;
++  }
++
++  blob = drmModeGetPropertyBlob (fd, value);
++  if (!blob)
++    return FALSE;
++
++  header = blob->data;
++  modifiers = (struct drm_format_modifier *)
++      ((gchar *) header + header->modifiers_offset);
++  formats = (guint32 *) ((gchar *) header + header->formats_offset);
++
++  for (i = 0; i < header->count_formats && !supported; i++) {
++    if (formats[i] != fourcc)
++      continue;
++
++    for (j = 0; j < header->count_modifiers; j++) {
++      struct drm_format_modifier *mod = &modifiers[j];
++
++      if ((i < mod->offset) || (i > mod->offset + 63))
++        continue;
++      if (!(mod->formats & (1ULL << (i - mod->offset))))
++        continue;
++      if (mod->modifier == modifier) {
++        supported = TRUE;
++        break;
++      }
++    }
++  }
++
++  drmModeFreePropertyBlob (blob);
++
++  if (!supported && modifier == DRM_FORMAT_MOD_LINEAR) {
++    /* Some drivers advertise linear formats in the basic plane list
++     * that their modifier blob omits (rk3588 esmart windows do this
++     * for packed YUV); accept the basic list as a linear fallback. */
++    for (j = 0; j < plane->count_formats; j++) {
++      if (plane->formats[j] == fourcc) {
++        supported = TRUE;
++        break;
++      }
++    }
++  }
++
++  return supported;
++}
++
++static void gst_kms_sink_adopt_plane (GstKMSSink * self, guint32 plane_id);
++
++/* The plane picked at start() is the first unused overlay of the crtc
++ * and knows nothing about the negotiated format; when that plane cannot
++ * scan out the format (e.g. a cluster window without multi-planar
++ * fourccs), move to another plane of the same crtc that can, instead of
++ * failing the pipeline with drmModeSetPlane EINVAL. */
++static gboolean
++plane_already_tried (const guint32 * tried, guint n_tried, guint32 plane_id)
++{
++  guint i;
++
++  for (i = 0; i < n_tried; i++) {
++    if (tried[i] == plane_id)
++      return TRUE;
++  }
++  return FALSE;
++}
++
++static void
++gst_kms_sink_ensure_plane_for_vinfo (GstKMSSink * self)
++{
++  drmModePlaneRes *pres;
++  drmModePlane *plane;
++  GstVideoInfo vinfo;
++  guint64 drm_modifier, modifier;
++  guint32 fourcc, fallback, old_plane_id, pipe, chosen_plane_id = 0,
++      busy_plane_id = 0;
++  gint i;
++
++  GST_OBJECT_LOCK (self);
++  old_plane_id = self->plane_id;
++  pipe = self->pipe;
++  vinfo = self->vinfo;
++  drm_modifier = self->vinfo_drm.drm_modifier;
++  GST_OBJECT_UNLOCK (self);
++
++  fourcc = get_scanout_fourcc (&vinfo, drm_modifier, &modifier, &fallback);
++
++  plane = drmModeGetPlane (self->fd, old_plane_id);
++  if (plane) {
++    gboolean ok = plane_has_scanout_format (self->fd, plane, fourcc,
++        modifier);
++
++    if (!ok && fallback)
++      ok = plane_has_scanout_format (self->fd, plane, fallback, modifier);
++    drmModeFreePlane (plane);
++    if (ok)
++      return;
++  }
++
++  GST_WARNING_OBJECT (self, "plane %d cannot scan out %" GST_FOURCC_FORMAT,
++      old_plane_id, GST_FOURCC_ARGS (fourcc));
++
++  pres = drmModeGetPlaneResources (self->fd);
++  if (!pres)
++    return;
++
++  /* Other overlays first, the primary plane (usually owned by the
++   * compositor or console) only as a last resort, and a busy overlay
++   * only after that. */
++  for (i = 0; i < pres->count_planes * 2; i++) {
++    drmModePlane *candidate;
++    gboolean ok, primary;
++    gint32 plane_type;
++
++    candidate =
++        drmModeGetPlane (self->fd, pres->planes[i % pres->count_planes]);
++    if (!candidate)
++      continue;
++
++    plane_type = drm_plane_get_type (self->fd, candidate);
++    primary = (plane_type == DRM_PLANE_TYPE_PRIMARY);
++
++    /* Pass 2 is the last resort: consider the primary plane too, but
++     * still never remember it as a busy fallback. */
++    if (primary && i < pres->count_planes) {
++      drmModeFreePlane (candidate);
++      continue;
++    }
++
++    if (!(candidate->possible_crtcs & (1 << pipe)) ||
++        candidate->plane_id == old_plane_id) {
++      drmModeFreePlane (candidate);
++      continue;
++    }
++
++    ok = plane_has_scanout_format (self->fd, candidate, fourcc, modifier);
++    if (!ok && fallback)
++      ok = plane_has_scanout_format (self->fd, candidate, fallback, modifier);
++    if (!ok) {
++      drmModeFreePlane (candidate);
++      continue;
++    }
++
++    if (candidate->fb_id) {
++      if (!busy_plane_id && !primary)
++        busy_plane_id = candidate->plane_id;
++      drmModeFreePlane (candidate);
++      continue;
++    }
++
++    chosen_plane_id = candidate->plane_id;
++    drmModeFreePlane (candidate);
++    break;
++  }
++
++  drmModeFreePlaneResources (pres);
++
++  if (!chosen_plane_id && busy_plane_id) {
++    GST_INFO_OBJECT (self, "switching to busy plane %d", busy_plane_id);
++    chosen_plane_id = busy_plane_id;
++  } else if (chosen_plane_id) {
++    GST_INFO_OBJECT (self, "switching to plane %d", chosen_plane_id);
++  }
++
++  if (chosen_plane_id) {
++    GST_OBJECT_LOCK (self);
++    gst_kms_sink_adopt_plane (self, chosen_plane_id);
++    GST_OBJECT_UNLOCK (self);
++  }
++}
++
++/* Move the sink to another plane: give the previous plane its original
++ * zpos back before abandoning it, stop it from scanning out its last
++ * frame (unless modesetting owns the primary plane, in which case force
++ * a re-modeset so the CRTC gets a persistent dumb FB), and let the new
++ * plane save and apply its own. */
++static void
++gst_kms_sink_adopt_plane (GstKMSSink * self, guint32 plane_id)
++{
++  gst_kms_sink_configure_plane_zpos (self, TRUE);
++  self->saved_zpos = -1;
++
++  if (self->modesetting_enabled && self->plane_id == self->primary_plane_id) {
++    self->mode_valid = FALSE;
++  } else {
++    drmModeSetPlane (self->fd, self->plane_id, self->crtc_id, 0, 0,
++        0, 0, 0, 0, 0, 0, 0, 0);
++  }
++
++  self->plane_id = plane_id;
++  /* The cached EOTF/COLOR_SPACE/zpos property ids belong to the old
++   * plane; zero them so the next use re-resolves on the new one. */
++  self->eotfPropID = 0;
++  self->colorSpacePropID = 0;
++  self->zposPropID = 0;
++  gst_kms_sink_configure_plane_zpos (self, FALSE);
++}
++
++/* Last resort after drmModeSetPlane failed: plane blobs have been
++ * observed advertising formats the hardware rejects (linear YUV on
++ * rk3588 cluster windows), so try each remaining capable plane of the
++ * same crtc before failing the pipeline.
++ * Must be called with GST_OBJECT_LOCK (self) held; temporarily releases
++ * the lock during DRM plane discovery ioctls. */
++static gboolean
++gst_kms_sink_retry_other_plane (GstKMSSink * self)
++{
++  drmModePlaneRes *pres;
++  GstVideoInfo vinfo;
++  guint64 drm_modifier, modifier;
++  guint32 fourcc, fallback, old_plane_id, pipe;
++  guint32 chosen_plane_id = 0, busy_plane_id = 0;
++  guint32 tried_copy[32];
++  guint n_tried;
++  gint fd;
++  gint i;
++
++  old_plane_id = self->plane_id;
++  if (!plane_already_tried (self->tried_planes, self->n_tried_planes,
++          old_plane_id) &&
++      self->n_tried_planes < G_N_ELEMENTS (self->tried_planes)) {
++    self->tried_planes[self->n_tried_planes++] = old_plane_id;
++  }
++
++  fd = self->fd;
++  pipe = self->pipe;
++  vinfo = self->vinfo;
++  drm_modifier = self->vinfo_drm.drm_modifier;
++  n_tried = self->n_tried_planes;
++  memcpy (tried_copy, self->tried_planes, n_tried * sizeof (guint32));
++
++  GST_OBJECT_UNLOCK (self);
++
++  fourcc = get_scanout_fourcc (&vinfo, drm_modifier, &modifier, &fallback);
++
++  pres = drmModeGetPlaneResources (fd);
++  if (pres) {
++    /* Other overlays first, the primary plane (usually owned by the
++     * compositor or console) only as a last resort. */
++    for (i = 0; i < pres->count_planes * 2 && !chosen_plane_id; i++) {
++      drmModePlane *candidate;
++      gint32 plane_type;
++      gboolean ok, primary;
++
++      candidate = drmModeGetPlane (fd,
++          pres->planes[i % pres->count_planes]);
++      if (!candidate)
++        continue;
++
++      plane_type = drm_plane_get_type (fd, candidate);
++      primary = (plane_type == DRM_PLANE_TYPE_PRIMARY);
++
++      if (primary && i < pres->count_planes) {
++        drmModeFreePlane (candidate);
++        continue;
++      }
++
++      if (!(candidate->possible_crtcs & (1 << pipe)) ||
++          plane_already_tried (tried_copy, n_tried, candidate->plane_id)) {
++        drmModeFreePlane (candidate);
++        continue;
++      }
++
++      ok = plane_has_scanout_format (fd, candidate, fourcc, modifier);
++      if (!ok && fallback)
++        ok = plane_has_scanout_format (fd, candidate, fallback, modifier);
++      if (!ok) {
++        drmModeFreePlane (candidate);
++        continue;
++      }
++
++      if (candidate->fb_id) {
++        if (!busy_plane_id)
++          busy_plane_id = candidate->plane_id;
++        drmModeFreePlane (candidate);
++        continue;
++      }
++
++      chosen_plane_id = candidate->plane_id;
++      drmModeFreePlane (candidate);
++    }
++
++    drmModeFreePlaneResources (pres);
++  }
++
++  GST_OBJECT_LOCK (self);
++
++  if (self->fd != fd || self->plane_id != (gint) old_plane_id)
++    return FALSE;
++
++  if (!chosen_plane_id && busy_plane_id) {
++    GST_WARNING_OBJECT (self, "plane %d failed to scan out %" GST_FOURCC_FORMAT
++        ", switching to busy plane %d", old_plane_id,
++        GST_FOURCC_ARGS (fourcc), busy_plane_id);
++    chosen_plane_id = busy_plane_id;
++  } else if (chosen_plane_id) {
++    GST_WARNING_OBJECT (self, "plane %d failed to scan out %" GST_FOURCC_FORMAT
++        ", switching to plane %d", old_plane_id, GST_FOURCC_ARGS (fourcc),
++        chosen_plane_id);
++  }
++
++  if (!chosen_plane_id)
++    return FALSE;
++
++  gst_kms_sink_adopt_plane (self, chosen_plane_id);
++  return TRUE;
++}
++
+ static gboolean
+ gst_kms_sink_start (GstBaseSink * bsink)
+ {
+@@ -1738,6 +2197,8 @@ gst_kms_sink_start (GstBaseSink * bsink)
+   if (!pres)
+     goto plane_resources_failed;
+ 
++  self->n_tried_planes = 0;
++
+   self->primary_plane_id =
+       find_primary_plane_for_crtc (self->fd, res, pres, self->pipe);
+   if (self->primary_plane_id <= 0)
+@@ -1913,6 +2374,7 @@ gst_kms_sink_stop (GstBaseSink * bsink)
+   gst_video_mastering_display_info_init (&self->hdr_minfo);
+   gst_video_content_light_level_init (&self->hdr_cll);
+   self->buffer_id = 0;
++  self->n_tried_planes = 0;
+   self->last_drm_modifier = DRM_FORMAT_MOD_LINEAR;
+ 
+   gst_buffer_replace (&self->last_buffer, NULL);
+@@ -2172,7 +2634,12 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
+     self->vinfo_drm.drm_modifier = DRM_FORMAT_MOD_LINEAR;
+   }
+ 
++  GST_OBJECT_LOCK (self);
+   self->vinfo = vinfo;
++  self->n_tried_planes = 0;
++  GST_OBJECT_UNLOCK (self);
++
++  gst_kms_sink_ensure_plane_for_vinfo (self);
+ 
+   if (!gst_kms_sink_calculate_display_ratio (self, &vinfo,
+           &GST_VIDEO_SINK_WIDTH (self), &GST_VIDEO_SINK_HEIGHT (self)))
+@@ -2654,7 +3121,7 @@ gst_kms_sink_show_frame (GstVideoSink * vsink, GstBuffer * buf)
+   GstVideoRectangle src = { 0, };
+   gint video_width, video_height, dar_w, dar_h;
+   guint64 cur_modifier;
+-  gboolean fullscreen;
++  gboolean fullscreen, orig_can_scale;
+   GstVideoRectangle dst = { 0, };
+   GstVideoRectangle result;
+   GstFlowReturn res;
+@@ -2696,6 +3163,7 @@ gst_kms_sink_show_frame (GstVideoSink * vsink, GstBuffer * buf)
+   GST_OBJECT_LOCK (self);
+   crop = gst_buffer_get_video_crop_meta (buffer);
+   fullscreen = self->fullscreen;
++  orig_can_scale = self->can_scale;
+ 
+ retry_set_plane:
+   src.x = 0;
+@@ -2809,6 +3277,15 @@ retry_set_plane:
+ 
+       goto retry_set_plane;
+     }
++
++    /* The plane might advertise a format it cannot really scan out;
++     * try another one before giving up. */
++    if (gst_kms_sink_retry_other_plane (self)) {
++      self->can_scale = orig_can_scale;
++      fullscreen = self->fullscreen;
++      goto retry_set_plane;
++    }
++
+     goto set_plane_failed;
+   }
+ 
+diff --git a/sys/kms/gstkmssink.h b/sys/kms/gstkmssink.h
+index f0d6291..98cec5b 100644
+--- a/sys/kms/gstkmssink.h
++++ b/sys/kms/gstkmssink.h
+@@ -109,6 +109,8 @@ struct _GstKMSSink {
+   /* reconfigure info if driver doesn't scale */
+   GstVideoRectangle pending_rect;
+   gboolean reconfigure;
++  guint32 tried_planes[32];
++  guint n_tried_planes;
+ 
+   gboolean is_internal_fd;
+   gboolean skip_vsync;

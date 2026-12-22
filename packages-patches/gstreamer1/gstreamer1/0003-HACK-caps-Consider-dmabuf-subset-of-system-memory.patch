@@ -1,20 +1,24 @@
-From cf0972624fdd41c33845ba4b34aaaabf79c67801 Mon Sep 17 00:00:00 2001
+From 15104f008c5b531405e399105beabdac1ffe8c3f Mon Sep 17 00:00:00 2001
 From: Jeffy Chen <jeffy.chen@rock-chips.com>
-Date: Tue, 19 Jul 2022 18:19:48 +0800
-Subject: [PATCH 3/4] HACK: caps: Consider dmabuf subset of system memory
+Date: Tue, 15 Dec 2026 17:44:58 +0800
+Subject: [PATCH] HACK: caps: Consider dmabuf subset of system memory
 
-Note, this is only true when the dmabuf is mmapable.
+Treat memory:DMABuf caps features as compatible with memory:SystemMemory
+for Rockchip dmabuf pipelines. Avoid copying GstCapsFeatures on the
+common non-DMABuf fast path, keep gst_caps_is_subset_structure_full()
+consistent with gst_caps_is_subset(), and avoid redundant retries.
 
+Upstream: Inappropriate [Rockchip specific]
 Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
 ---
- gst/gstcaps.c | 87 +++++++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 87 insertions(+)
+ gst/gstcaps.c | 82 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 78 insertions(+), 4 deletions(-)
 
 diff --git a/gst/gstcaps.c b/gst/gstcaps.c
-index 19861dab..7e145971 100644
+index 86939e5..f8a3ad2 100644
 --- a/gst/gstcaps.c
 +++ b/gst/gstcaps.c
-@@ -126,6 +126,23 @@ typedef struct _GstCapsImpl
+@@ -126,6 +126,62 @@ typedef struct _GstCapsImpl
  /* lock to protect multiple invocations of static caps to caps conversion */
  G_LOCK_DEFINE_STATIC (static_caps_lock);
  
@@ -22,181 +26,119 @@ index 19861dab..7e145971 100644
 +#define GST_CAPS_FEATURE_MEMORY_DMABUF "memory:DMABuf"
 +#endif
 +
++static inline gboolean
++gst_caps_features_has_dmabuf (const GstCapsFeatures * features)
++{
++  return features != NULL && !gst_caps_features_is_any (features) &&
++      gst_caps_features_contains (features, GST_CAPS_FEATURE_MEMORY_DMABUF);
++}
++
 +/* HACK: dma memory would likely provide system memory through mmap */
 +static gboolean
-+gst_caps_features_drop_dma (GstCapsFeatures * features)
++gst_caps_features_equal_or_dma_compat (const GstCapsFeatures * f1,
++    const GstCapsFeatures * f2, gboolean allow_f1_drop, gboolean allow_f2_drop)
 +{
-+  if (gst_caps_features_is_any (features) ||
-+      !gst_caps_features_contains (features, GST_CAPS_FEATURE_MEMORY_DMABUF))
-+    return FALSE;
++  if (gst_caps_features_is_equal (f1, f2))
++    return TRUE;
 +
-+  gst_caps_features_remove (features, GST_CAPS_FEATURE_MEMORY_DMABUF);
-+  gst_caps_features_add (features, GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY);
-+  return TRUE;
++  if (allow_f1_drop && gst_caps_features_has_dmabuf (f1)) {
++    GstCapsFeatures *c1 = gst_caps_features_copy (f1);
++    gboolean eq;
++
++    gst_caps_features_remove (c1, GST_CAPS_FEATURE_MEMORY_DMABUF);
++    gst_caps_features_add (c1, GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY);
++    eq = gst_caps_features_is_equal (c1, f2);
++    gst_caps_features_free (c1);
++    if (eq)
++      return TRUE;
++  }
++
++  if (allow_f2_drop && gst_caps_features_has_dmabuf (f2)) {
++    GstCapsFeatures *c2 = gst_caps_features_copy (f2);
++    gboolean eq;
++
++    gst_caps_features_remove (c2, GST_CAPS_FEATURE_MEMORY_DMABUF);
++    gst_caps_features_add (c2, GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY);
++    eq = gst_caps_features_is_equal (f1, c2);
++    gst_caps_features_free (c2);
++    if (eq)
++      return TRUE;
++  }
++
++  return FALSE;
++}
++
++static GstCapsFeatures *
++gst_caps_features_copy_drop_dma (const GstCapsFeatures * features)
++{
++  GstCapsFeatures *copy = gst_caps_features_copy (features);
++
++  gst_caps_features_remove (copy, GST_CAPS_FEATURE_MEMORY_DMABUF);
++  gst_caps_features_add (copy, GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY);
++  return copy;
 +}
 +
  static void gst_caps_transform_to_string (const GValue * src_value,
      GValue * dest_value);
- static gboolean gst_caps_from_string_inplace (GstCaps * caps,
-@@ -1691,6 +1708,8 @@ gst_caps_is_subset (const GstCaps * subset, const GstCaps * superset)
-     if (!f1)
-       f1 = GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY;
- 
-+    f1 = gst_caps_features_copy (f1);
-+retry:
-     for (j = GST_CAPS_LEN (superset) - 1; j >= 0; j--) {
-       s2 = gst_caps_get_structure_unchecked (superset, j);
-       f2 = gst_caps_get_features_unchecked (superset, j);
-@@ -1705,6 +1724,11 @@ gst_caps_is_subset (const GstCaps * subset, const GstCaps * superset)
-       }
-     }
- 
-+    if (j == -1 && gst_caps_features_drop_dma (f1))
-+      goto retry;
-+
-+    gst_caps_features_free (f1);
-+
-     /* If we found no superset for this subset structure
-      * we return FALSE immediately */
-     if (j == -1) {
-@@ -1947,10 +1971,26 @@ gst_caps_can_intersect (const GstCaps * caps1, const GstCaps * caps2)
+ static void gst_value_set_may_be_leaked (const GValue * value);
+@@ -1750,7 +1806,7 @@ gst_caps_is_subset (const GstCaps * subset, const GstCaps * superset)
+       if (!f2)
+         f2 = GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY;
+       if ((!gst_caps_features_is_any (f1) || gst_caps_features_is_any (f2)) &&
+-          gst_caps_features_is_equal (f1, f2)
++          gst_caps_features_equal_or_dma_compat (f1, f2, TRUE, FALSE)
+           && gst_structure_is_subset (s1, s2)) {
+         /* If we found a superset, continue with the next
+          * subset structure */
+@@ -1843,7 +1899,7 @@ gst_caps_is_subset_structure_full (const GstCaps * caps,
+     if (!f)
+       f = GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY;
+     if ((!gst_caps_features_is_any (features) || gst_caps_features_is_any (f))
+-        && gst_caps_features_is_equal (features, f)
++        && gst_caps_features_equal_or_dma_compat (features, f, TRUE, FALSE)
+         && gst_structure_is_subset (structure, s)) {
+       /* If we found a superset return TRUE */
+       return TRUE;
+@@ -2000,8 +2056,8 @@ gst_caps_can_intersect (const GstCaps * caps1, const GstCaps * caps2)
        features2 = gst_caps_get_features_unchecked (caps2, k);
        if (!features2)
          features2 = GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY;
-+
-+      features1 = gst_caps_features_copy (features1);
-+      features2 = gst_caps_features_copy (features2);
-+retry:
-       if (gst_caps_features_is_equal (features1, features2) &&
-           gst_structure_can_intersect (struct1, struct2)) {
-+        gst_caps_features_free (features1);
-+        gst_caps_features_free (features2);
+-      if (gst_caps_features_is_equal (features1, features2) &&
+-          gst_structure_can_intersect (struct1, struct2)) {
++      if (gst_caps_features_equal_or_dma_compat (features1, features2,
++              TRUE, TRUE) && gst_structure_can_intersect (struct1, struct2)) {
          return TRUE;
-+      } else {
-+        if (gst_caps_features_drop_dma (features1))
-+          goto retry;
-+
-+        if (gst_caps_features_drop_dma (features2))
-+          goto retry;
        }
-+
-+      gst_caps_features_free (features1);
-+      gst_caps_features_free (features2);
-+
        /* move down left */
-       k++;
-       if (G_UNLIKELY (j == 0))
-@@ -1973,6 +2013,7 @@ gst_caps_intersect_zig_zag (GstCaps * caps1, GstCaps * caps2)
-   GstCapsFeatures *features2;
-   GstCaps *dest;
-   GstStructure *istruct;
-+  gboolean drop_dma = FALSE;
- 
-   dest = gst_caps_new_empty ();
-   /* run zigzag on top line then right line, this preserves the caps order
-@@ -1993,6 +2034,8 @@ gst_caps_intersect_zig_zag (GstCaps * caps1, GstCaps * caps2)
-    */
-   len1 = GST_CAPS_LEN (caps1);
-   len2 = GST_CAPS_LEN (caps2);
-+
-+retry:
-   for (i = 0; i < len1 + len2 - 1; i++) {
-     /* caps1 index goes from 0 to GST_CAPS_LEN (caps1)-1 */
-     j = MIN (i, len1 - 1);
-@@ -2010,6 +2053,15 @@ gst_caps_intersect_zig_zag (GstCaps * caps1, GstCaps * caps2)
-       features2 = gst_caps_get_features_unchecked (caps2, k);
-       if (!features2)
-         features2 = GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY;
-+
-+      features1 = gst_caps_features_copy (features1);
-+      features2 = gst_caps_features_copy (features2);
-+
-+      if (drop_dma) {
-+        gst_caps_features_drop_dma (features1);
-+        gst_caps_features_drop_dma (features2);
-+      }
-+
-       if (gst_caps_features_is_equal (features1, features2)) {
-         istruct = gst_structure_intersect (struct1, struct2);
-         if (istruct) {
-@@ -2023,6 +2075,10 @@ gst_caps_intersect_zig_zag (GstCaps * caps1, GstCaps * caps2)
+@@ -2075,6 +2131,15 @@ gst_caps_intersect_zig_zag (GstCaps * caps1, GstCaps * caps2)
+                 gst_caps_merge_structure_full (dest, istruct,
                  gst_caps_features_copy_conditional (features1));
          }
++      } else if (gst_caps_features_equal_or_dma_compat (features1, features2,
++              TRUE, TRUE)) {
++        istruct = gst_structure_intersect (struct1, struct2);
++        if (istruct) {
++          GstCapsFeatures *ifeat = gst_caps_features_has_dmabuf (features1) ?
++              gst_caps_features_copy_drop_dma (features1) :
++              gst_caps_features_copy_drop_dma (features2);
++          dest = gst_caps_merge_structure_full (dest, istruct, ifeat);
++        }
        }
-+
-+      gst_caps_features_free (features1);
-+      gst_caps_features_free (features2);
-+
        /* move down left */
        k++;
-       if (G_UNLIKELY (j == 0))
-@@ -2030,6 +2086,13 @@ gst_caps_intersect_zig_zag (GstCaps * caps1, GstCaps * caps2)
-       j--;
-     }
-   }
-+
-+  /* try without DMA */
-+  if (CAPS_IS_EMPTY (dest) && !drop_dma) {
-+    drop_dma = TRUE;
-+    goto retry;
-+  }
-+
-   return dest;
- }
- 
-@@ -2057,20 +2120,34 @@ gst_caps_intersect_first (GstCaps * caps1, GstCaps * caps2)
-   GstCapsFeatures *features2;
-   GstCaps *dest;
-   GstStructure *istruct;
-+  gboolean drop_dma = FALSE;
- 
-   dest = gst_caps_new_empty ();
-   len1 = GST_CAPS_LEN (caps1);
-   len2 = GST_CAPS_LEN (caps2);
-+
-+retry:
-   for (i = 0; i < len1; i++) {
-     struct1 = gst_caps_get_structure_unchecked (caps1, i);
-     features1 = gst_caps_get_features_unchecked (caps1, i);
-     if (!features1)
-       features1 = GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY;
-+
-+    features1 = gst_caps_features_copy (features1);
-+
-     for (j = 0; j < len2; j++) {
-       struct2 = gst_caps_get_structure_unchecked (caps2, j);
-       features2 = gst_caps_get_features_unchecked (caps2, j);
-       if (!features2)
-         features2 = GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY;
-+
-+      features2 = gst_caps_features_copy (features2);
-+
-+      if (drop_dma) {
-+        gst_caps_features_drop_dma (features1);
-+        gst_caps_features_drop_dma (features2);
-+      }
-+
-       if (gst_caps_features_is_equal (features1, features2)) {
-         istruct = gst_structure_intersect (struct1, struct2);
-         if (istruct) {
-@@ -2084,7 +2161,17 @@ gst_caps_intersect_first (GstCaps * caps1, GstCaps * caps2)
+@@ -2136,6 +2201,15 @@ gst_caps_intersect_first (GstCaps * caps1, GstCaps * caps2)
+                 gst_caps_merge_structure_full (dest, istruct,
                  gst_caps_features_copy_conditional (features1));
          }
++      } else if (gst_caps_features_equal_or_dma_compat (features1, features2,
++              TRUE, TRUE)) {
++        istruct = gst_structure_intersect (struct1, struct2);
++        if (istruct) {
++          GstCapsFeatures *ifeat = gst_caps_features_has_dmabuf (features1) ?
++              gst_caps_features_copy_drop_dma (features1) :
++              gst_caps_features_copy_drop_dma (features2);
++          dest = gst_caps_merge_structure_full (dest, istruct, ifeat);
++        }
        }
-+
-+      gst_caps_features_free (features2);
      }
-+
-+    gst_caps_features_free (features1);
-+  }
-+
-+  /* try without DMA */
-+  if (CAPS_IS_EMPTY (dest) && !drop_dma) {
-+    drop_dma = TRUE;
-+    goto retry;
    }
- 
-   return dest;
--- 
-2.34.1
-

@@ -1,0 +1,116 @@
+From 96ebfd82e27cfca42ef966edc99b395a8ebb79fd Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Mon, 3 Oct 2022 21:03:04 +0800
+Subject: [PATCH] desktop-shell: Fix crash when hotplugging outputs
+
+Add null pointer checks and improve resource cleanup to prevent crashes
+during output hotplug events. Remove views safely from layers and handle
+disconnected outputs gracefully.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ desktop-shell/input-panel.c |  3 +++
+ desktop-shell/shell.c       | 11 +++++++++--
+ libweston/backend-drm/drm.c |  7 +++++++
+ libweston/compositor.c      |  6 ++++++
+ 4 files changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/desktop-shell/input-panel.c b/desktop-shell/input-panel.c
+index 17835fe9e..15cdb3301 100644
+--- a/desktop-shell/input-panel.c
++++ b/desktop-shell/input-panel.c
+@@ -64,6 +64,9 @@ calc_input_panel_position(struct input_panel_surface *ip_surface, struct weston_
+ 	struct desktop_shell *shell = ip_surface->shell;
+ 	struct weston_coord_global pos;
+ 
++	if (!ip_surface->output)
++		return -1;
++
+ 	if (ip_surface->panel) {
+ 		struct weston_view *view = get_default_view(shell->text_input.surface);
+ 		if (view == NULL)
+diff --git a/desktop-shell/shell.c b/desktop-shell/shell.c
+index 8b217a053..a04577039 100644
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -2009,6 +2009,7 @@ desktop_surface_removed(struct weston_desktop_surface *desktop_surface,
+ 	    shsurf->shell->win_close_animation_type == ANIMATION_FADE) {
+ 
+ 		if (shsurf->shell->compositor->state == WESTON_COMPOSITOR_ACTIVE &&
++		    shsurf->view->output &&
+ 		    shsurf->view->output->power_state == WESTON_OUTPUT_POWER_NORMAL) {
+ 			struct weston_coord_global pos;
+ 
+@@ -4564,7 +4565,7 @@ setup_output_destroy_handler(struct weston_compositor *ec,
+ static void
+ desktop_shell_destroy_layer(struct weston_layer *layer)
+ {
+-	struct weston_view *view;
++	struct weston_view *view, *tmp;
+ 	bool removed;
+ 
+ 	do {
+@@ -4589,9 +4590,15 @@ desktop_shell_destroy_layer(struct weston_layer *layer)
+ 		 * we restart the loop as long as we keep removing views from
+ 		 * the list.
+ 		 */
+-		wl_list_for_each(view, &layer->view_list.link, layer_link.link) {
++		wl_list_for_each_safe(view, tmp, &layer->view_list.link,
++				      layer_link.link) {
+ 			struct shell_surface *shsurf =
+ 				get_shell_surface(view->surface);
++
++			wl_list_remove(&view->layer_link.link);
++			wl_list_init(&view->layer_link.link);
++			view->layer_link.layer = NULL;
++
+ 			if (shsurf) {
+ 				desktop_shell_destroy_surface(shsurf);
+ 				removed = true;
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index 1306f419b..e8c77210b 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -3037,10 +3037,17 @@ drm_output_destroy(struct weston_output *base)
+ {
+ 	struct drm_output *output = to_drm_output(base);
+ 	struct drm_device *device = output->device;
++	struct drm_head *head, *tmp;
+ 
+ 	assert(output);
+ 	assert(!output->is_virtual);
+ 
++	wl_list_for_each_safe(head, tmp, &output->disable_head,
++			      disable_head_link) {
++		wl_list_remove(&head->disable_head_link);
++		wl_list_init(&head->disable_head_link);
++	}
++
+ 	if (output->page_flip_pending || output->atomic_complete_pending) {
+ 		if (!base->compositor->shutting_down) {
+ 			/* We are not shutting down, so we can wait for flip
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 4521e9de8..ea8550aba 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -8158,6 +8158,7 @@ static void
+ weston_compositor_remove_output(struct weston_output *output)
+ {
+ 	struct weston_compositor *compositor = output->compositor;
++	struct weston_animation *animation, *atmp;
+ 	struct weston_paint_node *pnode, *pntmp;
+ 	struct weston_view *view;
+ 	struct weston_head *head;
+@@ -8172,6 +8173,11 @@ weston_compositor_remove_output(struct weston_output *output)
+ 		output->idle_repaint_source = NULL;
+ 	}
+ 
++	wl_list_for_each_safe(animation, atmp, &output->animation_list, link) {
++		wl_list_remove(&animation->link);
++		wl_list_init(&animation->link);
++	}
++
+ 	wl_list_for_each_safe(pnode, pntmp,
+ 			      &output->paint_node_list, output_link) {
+ 		weston_paint_node_destroy(pnode);

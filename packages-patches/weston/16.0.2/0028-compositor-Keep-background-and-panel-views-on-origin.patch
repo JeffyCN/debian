@@ -1,0 +1,154 @@
+From ae0a5419c7362d7985065a9633af172f477ec59a Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 24 Mar 2026 12:14:44 +0800
+Subject: [PATCH] compositor: Keep background and panel views on original
+ output
+
+Background and panel views should not be reassigned to a new output
+during automatic output assignment.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ include/libweston/libweston.h |  6 ++++
+ libweston/compositor.c        | 54 ++++++++++++++++++++++++++++++++++-
+ 2 files changed, 59 insertions(+), 1 deletion(-)
+
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index 5f77761d3..249bfec82 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -1368,6 +1368,9 @@ struct weston_layer {
+ 	enum weston_layer_position position;
+ 	pixman_box32_t mask;
+ 	struct weston_layer_entry view_list;
++
++	/* If true, views should be bound to their current output */
++	bool should_bound_to_output;
+ };
+ 
+ struct weston_drm_format_array;
+@@ -2192,6 +2195,9 @@ struct weston_surface {
+ 	/** delay output repaint when surface is resizing */
+ 	bool wait_for_resizing;
+ 
++	/* If true, surface is bound to its current output */
++	bool bound_to_output;
++
+ 	/** the resize freeze for this surface was given up on: the
+ 	 * client does not follow the configure, so stop delaying the
+ 	 * output repaint for it. Kept at the end of the struct to not
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index abab9bccf..128989a9c 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -58,6 +58,7 @@
+ #include "timeline.h"
+ #include "weston-trace.h"
+ 
++#include <libweston/shell-utils.h>
+ #include <libweston/libweston.h>
+ #include <libweston/weston-log.h>
+ #include "linux-dmabuf.h"
+@@ -1725,6 +1726,26 @@ weston_surface_assign_output(struct weston_surface *es)
+ 	new_output = NULL;
+ 	max = 0;
+ 	mask = 0;
++
++	/* Keep bound surfaces pinned to their original output while at least
++	 * one view is on a layer; when unmapped, clear es->output so output
++	 * destruction cannot leave a dangling pointer. */
++	if (es->bound_to_output && es->output && !es->output->destroying) {
++		bool has_layer_view = false;
++
++		wl_list_for_each(view, &es->views, surface_link) {
++			if (get_view_layer(view)) {
++				has_layer_view = true;
++				break;
++			}
++		}
++		if (has_layer_view) {
++			new_output = es->output;
++			mask = 1u << es->output->id;
++			goto out;
++		}
++	}
++
+ 	pixman_region32_init(&region);
+ 	wl_list_for_each(view, &es->views, surface_link) {
+ 		/* Only views that are visible on some layer participate in
+@@ -1775,6 +1796,7 @@ weston_surface_assign_output(struct weston_surface *es)
+ 	}
+ 	pixman_region32_fini(&region);
+ 
++out:
+ 	es->output = new_output;
+ 	weston_surface_update_output_mask(es, mask);
+ 
+@@ -1838,6 +1860,20 @@ weston_view_assign_output(struct weston_view *ev)
+ 	new_output = NULL;
+ 	new_output_area = 0;
+ 	mask = 0;
++
++	/* Only views that are visible on some layer participate in
++	 * output_mask calculations. */
++	if (!get_view_layer(ev))
++		return;
++
++	/* Skip output reassignment for bound surfaces that already have an output */
++	if (ev->surface->bound_to_output && ev->surface->output &&
++	    !ev->surface->output->destroying) {
++		new_output = ev->surface->output;
++		mask = 1u << new_output->id;
++		goto out;
++	}
++
+ 	pixman_region32_init(&region);
+ 	wl_list_for_each(output, &ec->output_list, link) {
+ 		if (output->destroying)
+@@ -1869,14 +1905,17 @@ weston_view_assign_output(struct weston_view *ev)
+ 			continue;
+ 		}
+ 
+-		/* All else being equal, prefer the primary backend */
++		/* All else being equal, prefer the primary backend without
++		 * letting a later output clobber an earlier winner. */
+ 		if (new_output && new_output_area == area &&
++		    new_output->backend != ec->primary_backend &&
+ 		    output->backend == ec->primary_backend) {
+ 			new_output = output;
+ 		}
+ 	}
+ 	pixman_region32_fini(&region);
+ 
++out:
+ 	weston_view_set_output_mask(ev, mask);
+ 	weston_view_set_output(ev, new_output);
+ 
+@@ -4938,6 +4977,9 @@ weston_view_move_to_layer(struct weston_view *view,
+ 	wl_list_insert(&layer->link, &view->layer_link.link);
+ 	view->layer_link.layer = layer->layer;
+ 
++	if (layer->layer->should_bound_to_output)
++		view->surface->bound_to_output = true;
++
+ 	if (!visible)
+ 		return;
+ 
+@@ -5013,6 +5055,16 @@ weston_layer_set_position(struct weston_layer *layer,
+ {
+ 	struct weston_layer *below;
+ 
++	/* Background and panel surfaces should stay on original output */
++	switch (position) {
++	case WESTON_LAYER_POSITION_BACKGROUND:
++	case WESTON_LAYER_POSITION_UI:
++		layer->should_bound_to_output = true;
++		break;
++	default:
++		break;
++	}
++
+ 	wl_list_remove(&layer->link);
+ 
+ 	/* layer_list is ordered from top to bottom, the last layer being the

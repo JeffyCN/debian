@@ -1,0 +1,161 @@
+From d8de434dfb55fc2c99e56f1434627f38b317d160 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 4 Aug 2020 14:30:33 +0800
+Subject: [PATCH] input: Support touch calibration via environment variables
+
+Support touch calibration via environment variables:
+- WESTON_TOUCH_CALIBRATION for global/per-device touch calibration
+  matrix configuration.
+- WESTON_TOUCH_CALIBRATOR_IGNORE_VERIFY to allow skipping
+  verify_calibration() failures (useful for small screen emulation),
+  while still rejecting invalid matrices by default.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ clients/calibrator.c        | 14 +++++++++
+ clients/touch-calibrator.c  | 15 +++++-----
+ libweston/libinput-device.c | 58 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 80 insertions(+), 7 deletions(-)
+
+diff --git a/clients/calibrator.c b/clients/calibrator.c
+index b98a676b3..1d30ce064 100644
+--- a/clients/calibrator.c
++++ b/clients/calibrator.c
+@@ -106,6 +106,7 @@ finish_calibration (struct calibrator *calibrator)
+ 	struct weston_matrix m;
+ 	struct weston_matrix inverse;
+ 	struct weston_vector x_calib, y_calib;
++	struct rectangle allocation;
+ 	int i;
+ 
+ 
+@@ -141,6 +142,19 @@ finish_calibration (struct calibrator *calibrator)
+ 		x_calib.v.el[0], x_calib.v.el[1], x_calib.v.el[2],
+ 		y_calib.v.el[0], y_calib.v.el[1], y_calib.v.el[2]);
+ 
++	/* Output normalized calibration values for env usage */
++	widget_get_allocation(calibrator->widget, &allocation);
++	if (allocation.width > 0 && allocation.height > 0) {
++		x_calib.v.el[1] *= (float)allocation.height / allocation.width;
++		x_calib.v.el[2] /= allocation.width;
++		y_calib.v.el[0] *= (float)allocation.width / allocation.height;
++		y_calib.v.el[2] /= allocation.height;
++	}
++
++	printf ("Final calibration values: %f %f %f %f %f %f\n",
++		x_calib.v.el[0], x_calib.v.el[1], x_calib.v.el[2],
++		y_calib.v.el[0], y_calib.v.el[1], y_calib.v.el[2]);
++
+ 	exit(0);
+ }
+ 
+diff --git a/clients/touch-calibrator.c b/clients/touch-calibrator.c
+index 374ae492e..1e88c2320 100644
+--- a/clients/touch-calibrator.c
++++ b/clients/touch-calibrator.c
+@@ -775,11 +775,9 @@ touch_device_handler(void *data, struct weston_touch_calibration *c,
+ 		return;
+ 	}
+ 
+-	if (cal->device_name)
+-		return;
+-
+-	if (strcmp(cal->match_name, device) == 0 ||
+-	    strcmp(cal->match_name, head) == 0)
++	if (!cal->device_name &&
++	    (strcmp(cal->match_name, device) == 0 ||
++	     strcmp(cal->match_name, head) == 0))
+ 		cal->device_name = strdup(device);
+ }
+ 
+@@ -849,8 +847,11 @@ calibrator_run(struct calibrator *cal)
+ 	if (compute_calibration(cal, result) < 0)
+ 		return CAL_EXIT_ERROR;
+ 
+-	if (verify_calibration(cal, result) < 0)
+-		return CAL_EXIT_ERROR;
++	if (verify_calibration(cal, result) < 0) {
++		if (!getenv("WESTON_TOUCH_CALIBRATOR_IGNORE_VERIFY"))
++			return CAL_EXIT_ERROR;
++		pr_ver("Ignoring verify errors.\n");
++	}
+ 
+ 	pr_ver("Calibration values:");
+ 	for (i = 0; i < 6; i++)
+diff --git a/libweston/libinput-device.c b/libweston/libinput-device.c
+index 42505ceca..3bda29f8f 100644
+--- a/libweston/libinput-device.c
++++ b/libweston/libinput-device.c
+@@ -876,6 +876,28 @@ evdev_device_process_event(struct libinput_event *event)
+ 	return handled;
+ }
+ 
++/* Find a calibration group in a comma separated list of
++ * "<prefix><matrix>" groups. The prefix must match at the start of a
++ * group, so that a device name that is a substring of another one does
++ * not pick up the wrong matrix. */
++static const char *
++find_calibration_group(const char *values, const char *prefix)
++{
++	size_t len = strlen(prefix);
++	const char *p = values;
++
++	while (p && *p) {
++		if (!strncmp(p, prefix, len))
++			return p;
++
++		p = strchr(p, ',');
++		if (p)
++			p++;
++	}
++
++	return NULL;
++}
++
+ static void
+ notify_output_destroy(struct wl_listener *listener, void *data)
+ {
+@@ -926,6 +948,42 @@ evdev_device_set_calibration(struct evdev_device *device)
+ 		return;
+ 	}
+ 
++	calibration_values = getenv("WESTON_TOUCH_CALIBRATION");
++	if (calibration_values) {
++		const char *values;
++		char prefix[256];
++
++		/* Match by device name: "device_name:" */
++		snprintf(prefix, sizeof(prefix), "%s:",
++			 libinput_device_get_name(device->device));
++		values = find_calibration_group(calibration_values, prefix);
++
++		/* Fallback: match by event node (sysname): "eventX:" */
++		if (!values) {
++			snprintf(prefix, sizeof(prefix), "%s:", sysname);
++			values = find_calibration_group(calibration_values, prefix);
++		}
++
++		if (values)
++			values += strlen(prefix);
++
++		/* Use global calibration if no device match */
++		if (!values)
++			values = calibration_values;
++
++		/* Parse 6-float calibration matrix */
++		if ((sscanf(values, "%f %f %f %f %f %f",
++			    &calibration.m[0],
++			    &calibration.m[1],
++			    &calibration.m[2],
++			    &calibration.m[3],
++			    &calibration.m[4],
++			    &calibration.m[5]) == 6)) {
++			do_set_calibration(device, &calibration);
++			return;
++		}
++	}
++
+ 	width = device->output->width;
+ 	height = device->output->height;
+ 	if (width == 0 || height == 0)

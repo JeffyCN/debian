@@ -1,0 +1,213 @@
+From fd5733ede2e6b2c7b41a3c5b9c03c4eb5bc5b318 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Mon, 19 Apr 2021 09:40:10 +0800
+Subject: [PATCH] HACK: gl-renderer: Add Mali GPU compatibility workarounds
+
+Combine Mali GPU compatibility workarounds in gl-renderer:
+- Provide GL_EXT_texture_storage_compression fallback definitions when
+  system GLES2/gl2ext.h predates the extension.
+- Work around missing GL_EXT_unpack_subimage on old Mali GPUs (Utgard).
+- Disable buffer age and partial update when explicit sync is
+  unsupported (e.g. old Midgard GPUs).
+- Use GL_TEXTURE_EXTERNAL_OES for importing dma-buf on Mali GPUs.
+- Force YUV fallback dmabuf formats for old Mali GPUs (Utgard).
+- Bind to an output context before texture upload to avoid random hangs
+  during hotplug events on Mali GPUs.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/renderer-gl/gl-renderer-internal.h | 21 +++++++
+ libweston/renderer-gl/gl-renderer.c          | 63 +++++++++++++++-----
+ 2 files changed, 70 insertions(+), 14 deletions(-)
+
+diff --git a/libweston/renderer-gl/gl-renderer-internal.h b/libweston/renderer-gl/gl-renderer-internal.h
+index 1752db28f..5798c02b7 100644
+--- a/libweston/renderer-gl/gl-renderer-internal.h
++++ b/libweston/renderer-gl/gl-renderer-internal.h
+@@ -68,6 +68,27 @@
+ #include <GLES2/gl2ext.h>
+ #include <GLES3/gl32.h>
+ 
++#ifndef GL_EXT_texture_storage_compression
++#define GL_EXT_texture_storage_compression 1
++#define GL_SURFACE_COMPRESSION_EXT                    0x96C0
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_NONE_EXT    0x96C1
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_DEFAULT_EXT 0x96C2
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_1BPC_EXT    0x96C4
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_2BPC_EXT    0x96C5
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_3BPC_EXT    0x96C6
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_4BPC_EXT    0x96C7
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_5BPC_EXT    0x96C8
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_6BPC_EXT    0x96C9
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_7BPC_EXT    0x96CA
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_8BPC_EXT    0x96CB
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_9BPC_EXT    0x96CC
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_10BPC_EXT   0x96CD
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_11BPC_EXT   0x96CE
++#define GL_SURFACE_COMPRESSION_FIXED_RATE_12BPC_EXT   0x96CF
++typedef void (GL_APIENTRYP PFNGLTEXSTORAGEATTRIBS2DEXTPROC) (GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, const GLint *attrib_list);
++typedef void (GL_APIENTRYP PFNGLTEXSTORAGEATTRIBS3DEXTPROC) (GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, const GLint *attrib_list);
++#endif
++
+ #include "color.h"
+ #include "libweston-internal.h"
+ #include "shared/weston-egl-ext.h"  /* for PFN* stuff */
+diff --git a/libweston/renderer-gl/gl-renderer.c b/libweston/renderer-gl/gl-renderer.c
+index 81bb5e5be..4bcfd16fd 100644
+--- a/libweston/renderer-gl/gl-renderer.c
++++ b/libweston/renderer-gl/gl-renderer.c
+@@ -1034,6 +1034,9 @@ import_simple_dmabuf(struct gl_renderer *,
+ 		     const struct dmabuf_attributes *,
+ 		     const struct weston_color_representation *);
+ 
++static int
++use_output(struct weston_output *output);
++
+ static weston_renderbuffer_t
+ gl_renderer_create_renderbuffer_dmabuf(struct weston_output *output,
+ 				       struct linux_dmabuf_memory *dmabuf,
+@@ -1050,6 +1053,9 @@ gl_renderer_create_renderbuffer_dmabuf(struct weston_output *output,
+ 	info = pixel_format_get_info(attributes->format);
+ 	assert(info->color_model != COLOR_MODEL_YUV);
+ 
++	if (use_output(output) < 0)
++		return NULL;
++
+ 	image = import_simple_dmabuf(gr, attributes, NULL);
+ 	if (image == EGL_NO_IMAGE_KHR) {
+ 		weston_log("Failed to import dmabuf\n");
+@@ -3373,6 +3379,7 @@ gl_renderer_repaint_output(struct weston_output *output,
+ static void
+ gl_renderer_flush_damage(struct weston_paint_node *pnode)
+ {
++	struct weston_output *output = pnode->output;
+ 	struct weston_surface *surface = pnode->surface;
+ 	struct gl_renderer *gr = get_renderer(surface->compositor);
+ 	const struct weston_testsuite_quirks *quirks =
+@@ -3398,13 +3405,23 @@ gl_renderer_flush_damage(struct weston_paint_node *pnode)
+ 	if (!buffer->shm_buffer)
+ 		return;
+ 
++	/* HACK: Ensure a valid context is bound for texture uploads.
++	 * Without this, Mali GPUs may hang during hotplug events when
++	 * uploading texture data without a proper context. */
++	if (output)
++		use_output(output);
++
++	bool has_unpack_subimage = gr->gl_version >= gl_version(3, 0) ||
++		gl_extensions_has(gr, EXTENSION_EXT_UNPACK_SUBIMAGE);
++
+ 	if (!pixman_region32_not_empty(&gb->texture_damage) &&
+ 	    !gb->needs_full_upload)
+ 		goto done;
+ 
+ 	data = wl_shm_buffer_get_data(buffer->shm_buffer);
+ 
+-	if (gb->needs_full_upload || quirks->force_full_upload) {
++	if (gb->needs_full_upload || quirks->force_full_upload ||
++	    !has_unpack_subimage) {
+ 		wl_shm_buffer_begin_access(buffer->shm_buffer);
+ 
+ 		for (j = 0; j < gb->num_textures; j++) {
+@@ -3412,8 +3429,11 @@ gl_renderer_flush_damage(struct weston_paint_node *pnode)
+ 			int vsub = pixel_format_vsub(buffer->pixel_format, j);
+ 
+ 			glBindTexture(GL_TEXTURE_2D, gb->textures[j]);
+-			glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT,
+-				      gb->pitch / hsub);
++
++			if (has_unpack_subimage)
++				glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT,
++					      gb->pitch / hsub);
++
+ 			gl_texture_2d_store(gr, 0, 0, 0, buffer->width / hsub,
+ 					    buffer->height / vsub,
+ 					    gb->texture_format[j].external,
+@@ -3454,9 +3474,11 @@ gl_renderer_flush_damage(struct weston_paint_node *pnode)
+ 	wl_shm_buffer_end_access(buffer->shm_buffer);
+ 
+ done:
+-	glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, 0);
+-	glPixelStorei(GL_UNPACK_SKIP_PIXELS_EXT, 0);
+-	glPixelStorei(GL_UNPACK_SKIP_ROWS_EXT, 0);
++	if (has_unpack_subimage) {
++		glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, 0);
++		glPixelStorei(GL_UNPACK_SKIP_PIXELS_EXT, 0);
++		glPixelStorei(GL_UNPACK_SKIP_ROWS_EXT, 0);
++	}
+ 
+ 	pixman_region32_fini(&gb->texture_damage);
+ 	pixman_region32_init(&gb->texture_damage);
+@@ -3517,6 +3539,10 @@ gl_renderer_attach_shm(struct weston_surface *es, struct weston_buffer *buffer)
+ 	unsigned int i, j;
+ 	const struct yuv_format_descriptor *yuv = NULL;
+ 
++	if (eglGetCurrentContext() != gr->egl_context)
++		eglMakeCurrent(gr->egl_display, EGL_NO_SURFACE,
++			       EGL_NO_SURFACE, gr->egl_context);
++
+ 	/* When sampling YUV input textures and converting to RGB by hand, we
+ 	 * have to bind to each plane separately, with a different format. For
+ 	 * example, YUYV will have a single wl_shm input plane, but be bound as
+@@ -4151,7 +4177,10 @@ import_dmabuf(struct gl_renderer *gr,
+ 					 &color_rep);
+ 	if (egl_image != EGL_NO_IMAGE_KHR) {
+ 		const GLint swizzles[] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
+-		GLenum target = choose_texture_target(gr, &dmabuf->attributes);
++		/* HACK: Mali GPUs require GL_TEXTURE_EXTERNAL_OES for dma-buf import. */
++		GLenum target = gl_extensions_has(gr, EXTENSION_OES_EGL_IMAGE_EXTERNAL) ?
++			GL_TEXTURE_EXTERNAL_OES :
++			choose_texture_target(gr, &dmabuf->attributes);
+ 
+ 		gb->num_images = 1;
+ 		gb->images[0] = egl_image;
+@@ -4203,10 +4232,8 @@ gl_renderer_query_dmabuf_formats(struct weston_compositor *wc,
+ 
+ 	if (!egl_display_has(gr, EXTENSION_EXT_IMAGE_DMA_BUF_IMPORT_MODIFIERS) ||
+ 	    !gr->query_dmabuf_formats(gr->egl_display, 0, NULL, &num)) {
+-		if (gl_features_has(gr, FEATURE_TEXTURE_RG))
+-			num = ARRAY_LENGTH(fallback_formats);
+-		else
+-			num = 2;
++		/* For old Mali GPUs (e.g. Utgard). */
++		num = ARRAY_LENGTH(fallback_formats);
+ 		fallback = true;
+ 	}
+ 
+@@ -5139,7 +5166,9 @@ gl_renderer_output_destroy(struct weston_output *output)
+ 	eglMakeCurrent(gr->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+ 		       gr->egl_context);
+ 
+-	weston_platform_destroy_egl_surface(gr->egl_display, go->egl_surface);
++	if (go->egl_surface != EGL_NO_SURFACE)
++		weston_platform_destroy_egl_surface(gr->egl_display,
++						    go->egl_surface);
+ 
+ 	if (!wl_list_empty(&go->timeline_render_point_list))
+ 		weston_log("warning: discarding pending timeline render"
+@@ -5471,8 +5500,15 @@ gl_renderer_display_create(struct weston_compositor *ec,
+ 	ec->capabilities |= WESTON_CAP_ROTATION_ANY;
+ 	ec->capabilities |= WESTON_CAP_CAPTURE_YFLIP;
+ 	ec->capabilities |= WESTON_CAP_VIEW_CLIP_MASK;
+-	if (gl_features_has(gr, FEATURE_EXPLICIT_SYNC))
++	if (gl_features_has(gr, FEATURE_EXPLICIT_SYNC)) {
+ 		ec->capabilities |= WESTON_CAP_EXPLICIT_SYNC;
++	} else {
++		/* HACK: Disable buffer age and partial update together for old
++		 * GPUs lacking explicit sync so KHR_partial_update is never
++		 * called without a valid buffer age query. */
++		gr->egl_display_extensions &= ~(EXTENSION_EXT_BUFFER_AGE |
++						EXTENSION_KHR_PARTIAL_UPDATE);
++	}
+ 	if (gl_features_has(gr, FEATURE_COLOR_TRANSFORMS))
+ 		ec->capabilities |= WESTON_CAP_COLOR_OPS;
+ 	ec->capabilities |= WESTON_CAP_COLOR_REP;
+@@ -5655,7 +5691,6 @@ gl_renderer_setup(struct weston_compositor *ec)
+ 	if (gr->gl_version < gl_version(3, 0) &&
+ 	    !gl_extensions_has(gr, EXTENSION_EXT_UNPACK_SUBIMAGE)) {
+ 		weston_log("GL_EXT_unpack_subimage not available.\n");
+-		return -1;
+ 	}
+ 
+ 	if (gl_extensions_has(gr, EXTENSION_OES_MAPBUFFER))

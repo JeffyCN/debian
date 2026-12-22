@@ -1,0 +1,105 @@
+From bcf56f93a92b053f762b8b4ad343195de9ecf3f9 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:34:42 +0800
+Subject: [PATCH] gl: x11: Honor render-rectangle and decorations for toplevel
+ window
+
+Apply render-rectangle position and size before mapping toplevel X11 GL
+windows, only set USPosition when a render-rectangle is configured so
+default WM placement is preserved, and honor GST_GL_X11_NO_DECORATIONS=1
+to disable Motif WM decorations on toplevel X11 GL windows.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ gst-libs/gst/gl/x11/gstglwindow_x11.c | 61 ++++++++++++++++++++++++++-
+ 1 file changed, 59 insertions(+), 2 deletions(-)
+
+diff --git a/gst-libs/gst/gl/x11/gstglwindow_x11.c b/gst-libs/gst/gl/x11/gstglwindow_x11.c
+index 77eecd1..747f5c6 100644
+--- a/gst-libs/gst/gl/x11/gstglwindow_x11.c
++++ b/gst-libs/gst/gl/x11/gstglwindow_x11.c
+@@ -70,6 +70,18 @@ struct _GstGLWindowX11Private
+ G_DEFINE_TYPE_WITH_PRIVATE (GstGLWindowX11, gst_gl_window_x11,
+     GST_TYPE_GL_WINDOW);
+ 
++typedef struct
++{
++  unsigned long flags;
++  unsigned long functions;
++  unsigned long decorations;
++  long input_mode;
++  unsigned long status;
++}
++MotifWmHints, MwmHints;
++
++#define MWM_HINTS_DECORATIONS   (1L << 1)
++
+ static guintptr gst_gl_window_x11_get_display (GstGLWindow * window);
+ guintptr gst_gl_window_x11_get_gl_context (GstGLWindow * window);
+ gboolean gst_gl_window_x11_activate (GstGLWindow * window, gboolean activate);
+@@ -229,6 +241,30 @@ gst_gl_window_x11_create_window (GstGLWindowX11 * window_x11)
+       window_x11->visual_info->depth, InputOutput,
+       window_x11->visual_info->visual, mask, &win_attr);
+ 
++  /* Set decoration for toplevel window */
++  if (!window_x11->parent_win) {
++    Atom atom = XInternAtom (window_x11->device, "_MOTIF_WM_HINTS", True);
++
++    if (atom != None) {
++      const gchar *env = g_getenv ("GST_GL_X11_NO_DECORATIONS");
++      gboolean no_decorations = env && env[0] &&
++          g_ascii_strcasecmp (env, "0") != 0 &&
++          g_ascii_strcasecmp (env, "false") != 0 &&
++          g_ascii_strcasecmp (env, "no") != 0 &&
++          g_ascii_strcasecmp (env, "off") != 0;
++      MotifWmHints hints = { 0, };
++
++      hints.flags |= MWM_HINTS_DECORATIONS;
++      hints.decorations = no_decorations ? 0 : (1 << 0);
++
++      XChangeProperty (window_x11->device, window_x11->internal_win_id,
++          atom, atom, 32, PropModeReplace,
++          (guchar *) & hints, sizeof (MotifWmHints) / sizeof (long));
++
++      XSync (window_x11->device, FALSE);
++    }
++  }
++
+   gst_gl_window_x11_handle_events (GST_GL_WINDOW (window_x11),
+       window_x11->priv->handle_events);
+ 
+@@ -410,10 +446,31 @@ _show_window (GstGLWindow * window)
+   guint width = window_x11->priv->preferred_width;
+   guint height = window_x11->priv->preferred_height;
+ 
++  if (window_x11->priv->render_rect.w > 0 &&
++      window_x11->priv->render_rect.h > 0) {
++    width = window_x11->priv->render_rect.w;
++    height = window_x11->priv->render_rect.h;
++  }
++
+   if (!window_x11->visible) {
+     if (!window_x11->parent_win) {
+-      XResizeWindow (window_x11->device, window_x11->internal_win_id,
+-          width, height);
++      if (window_x11->priv->render_rect.w > 0 &&
++          window_x11->priv->render_rect.h > 0) {
++        XSizeHints hints = { 0 };
++
++        hints.flags = USPosition | USSize;
++        hints.x = window_x11->priv->render_rect.x;
++        hints.y = window_x11->priv->render_rect.y;
++        hints.width = width;
++        hints.height = height;
++        XSetWMNormalHints (window_x11->device, window_x11->internal_win_id,
++            &hints);
++        XMoveResizeWindow (window_x11->device, window_x11->internal_win_id,
++            hints.x, hints.y, width, height);
++      } else {
++        XResizeWindow (window_x11->device, window_x11->internal_win_id,
++            width, height);
++      }
+ 
+       gst_gl_window_resize (window, width, height);
+     }

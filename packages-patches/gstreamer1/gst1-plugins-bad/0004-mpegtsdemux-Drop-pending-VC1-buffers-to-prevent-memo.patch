@@ -1,0 +1,32 @@
+From 8e76773a7c9ab7308593b24eb56a494e0ac242b1 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:31:36 +0800
+Subject: [PATCH] mpegtsdemux: Drop pending VC1 buffers to prevent memory leak
+
+Drop pending VC1 buffers when pending_ts is active and check_pending_buffers
+fails to avoid unbounded pending buffer accumulation.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ gst/mpegtsdemux/tsdemux.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/gst/mpegtsdemux/tsdemux.c b/gst/mpegtsdemux/tsdemux.c
+index 5d6ba46..4906806 100644
+--- a/gst/mpegtsdemux/tsdemux.c
++++ b/gst/mpegtsdemux/tsdemux.c
+@@ -3732,6 +3732,13 @@ gst_ts_demux_push_pending_data (GstTSDemux * demux, TSDemuxStream * stream,
+     }
+ 
+     if (G_UNLIKELY (stream->pending_ts && !check_pending_buffers (demux))) {
++      if (((MpegTSBaseStream *) stream)->registration_id == DRF_ID_VC1) {
++        if (buffer)
++          gst_buffer_unref (buffer);
++        else
++          gst_buffer_list_unref (buffer_list);
++        goto beach;
++      }
+       if (buffer) {
+         PendingBuffer *pend;
+         pend = g_new0 (PendingBuffer, 1);

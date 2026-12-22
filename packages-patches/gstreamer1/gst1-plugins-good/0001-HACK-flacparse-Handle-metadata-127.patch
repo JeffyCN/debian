@@ -1,33 +1,69 @@
-From 5e375ec077361c74c2b139ff37563bd421d76157 Mon Sep 17 00:00:00 2001
+From 715fc64a09643aae1341a06fe3ffd1e677045115 Mon Sep 17 00:00:00 2001
 From: "james.lin" <james.lin@rock-chips.com>
-Date: Tue, 23 Jan 2018 19:19:36 +0800
-Subject: [PATCH 01/12] HACK: flacparse: Handle metadata 127
+Date: Tue, 15 Dec 2026 22:15:17 +0800
+Subject: [PATCH] HACK: flacparse: Handle metadata 127
 
+Skip invalid metadata block type 127 with a warning instead of appending
+it to headers or aborting before handling is_last.
+
+Upstream: Inappropriate [Rockchip specific]
 Signed-off-by: james.lin <james.lin@rock-chips.com>
 Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
 ---
- gst/audioparsers/gstflacparse.c | 3 +++
- 1 file changed, 3 insertions(+)
+ gst/audioparsers/gstflacparse.c | 38 ++++++++++++++++-----------------
+ 1 file changed, 19 insertions(+), 19 deletions(-)
 
 diff --git a/gst/audioparsers/gstflacparse.c b/gst/audioparsers/gstflacparse.c
-index ae31cd57..05598d55 100644
+index 801a89f..79098c4 100644
 --- a/gst/audioparsers/gstflacparse.c
 +++ b/gst/audioparsers/gstflacparse.c
-@@ -1650,11 +1650,14 @@ gst_flac_parse_parse_frame (GstBaseParse * parse, GstBaseParseFrame * frame,
-     gboolean is_last = map.data[0] >> 7;
+@@ -1649,30 +1649,30 @@ gst_flac_parse_parse_frame (GstBaseParse * parse, GstBaseParseFrame * frame,
      guint type = (map.data[0] & 0x7F);
  
-+    /* HACK: Handle metadata 127 */
-+#if 0
      if (type == 127) {
-       GST_WARNING_OBJECT (flacparse, "Invalid metadata block type 127");
-       res = GST_BASE_PARSE_FLOW_DROPPED;
-       goto cleanup;
+-      GST_WARNING_OBJECT (flacparse, "Invalid metadata block type 127");
+-      res = GST_BASE_PARSE_FLOW_DROPPED;
+-      goto cleanup;
+-    }
+-
+-    GST_DEBUG_OBJECT (flacparse, "Handling metadata block of type %u", type);
++      /* HACK: Tolerate invalid metadata block type 127 without forwarding it
++       * as a valid header, while still honoring is_last to reach DATA state. */
++      GST_WARNING_OBJECT (flacparse, "Skipping invalid metadata block type 127");
++    } else {
++      GST_DEBUG_OBJECT (flacparse, "Handling metadata block of type %u", type);
+ 
+-    sbuffer = gst_buffer_copy_region (buffer, GST_BUFFER_COPY_ALL, 0, size);
++      sbuffer = gst_buffer_copy_region (buffer, GST_BUFFER_COPY_ALL, 0, size);
+ 
+-    if (gst_flac_parse_handle_block_type (flacparse, type, sbuffer)) {
+-      gst_flac_parse_reset_buffer_time_and_offset (sbuffer);
+-      flacparse->headers = g_list_append (flacparse->headers, sbuffer);
+-    } else {
+-      GST_WARNING_OBJECT (parse, "failed to parse header of type %u", type);
+-      GST_MEMDUMP_OBJECT (parse, "bad header data", map.data, size);
++      if (gst_flac_parse_handle_block_type (flacparse, type, sbuffer)) {
++        gst_flac_parse_reset_buffer_time_and_offset (sbuffer);
++        flacparse->headers = g_list_append (flacparse->headers, sbuffer);
++      } else {
++        GST_WARNING_OBJECT (parse, "failed to parse header of type %u", type);
++        GST_MEMDUMP_OBJECT (parse, "bad header data", map.data, size);
+ 
+-      gst_buffer_unref (sbuffer);
++        gst_buffer_unref (sbuffer);
+ 
+-      /* error out unless we have a STREAMINFO header */
+-      if (flacparse->samplerate == 0 || flacparse->bps == 0)
+-        goto header_parsing_error;
++        /* error out unless we have a STREAMINFO header */
++        if (flacparse->samplerate == 0 || flacparse->bps == 0)
++          goto header_parsing_error;
+ 
+-      /* .. in which case just stop header parsing and try to find audio */
+-      is_last = TRUE;
++        /* .. in which case just stop header parsing and try to find audio */
++        is_last = TRUE;
++      }
      }
-+#endif
  
-     GST_DEBUG_OBJECT (flacparse, "Handling metadata block of type %u", type);
- 
--- 
-2.34.1
-
+     if (is_last) {

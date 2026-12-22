@@ -1,0 +1,655 @@
+From f5377bdfbd78dd930f18109770a2b68a5830f1de Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 09:30:27 +0800
+Subject: [PATCH] backend-drm: Support increasing the number of render buffers
+
+Allow configuring the number of DRM output render buffers via
+WESTON_DRM_MIN_BUFFERS (clamped to 2..16) across GL surfaceless,
+Vulkan, and Pixman renderers.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/backend-drm/drm-gbm.c      | 175 ++++++++++++++++++++-------
+ libweston/backend-drm/drm-internal.h |  15 ++-
+ libweston/backend-drm/drm.c          |  29 ++++-
+ libweston/renderer-gl/gl-renderer.c  | 117 ++++++++++++++++--
+ libweston/renderer-gl/gl-renderer.h  |  22 ++++
+ 5 files changed, 300 insertions(+), 58 deletions(-)
+
+diff --git a/libweston/backend-drm/drm-gbm.c b/libweston/backend-drm/drm-gbm.c
+index f1426e6a7..183f8516b 100644
+--- a/libweston/backend-drm/drm-gbm.c
++++ b/libweston/backend-drm/drm-gbm.c
+@@ -265,24 +265,24 @@ err:
+ 	return -1;
+ }
+ 
+-static void
+-create_gbm_surface(struct gbm_device *gbm, struct drm_output *output)
++/**
++ * create_gbm_surface - Create a single GBM surface for DRM output
++ * @gbm: GBM device handle
++ * @output: Target DRM output
++ * @fmt: Pre-validated DRM format for the output
++ *
++ * Return: Valid GBM surface on success, NULL on failure
++ */
++static struct gbm_surface *
++create_gbm_surface(struct gbm_device *gbm, struct drm_output *output,
++		   struct weston_drm_format *fmt)
+ {
+ 	struct weston_mode *mode = output->base.current_mode;
+-	struct drm_plane *plane = output->scanout_handle->plane;
+-	struct weston_drm_format *fmt;
++	struct drm_device *device = output->device;
++	struct gbm_surface *gbm_surface = NULL;
+ 	const uint64_t *modifiers;
+ 	unsigned int num_modifiers;
+ 
+-	fmt = weston_drm_format_array_find_format(&plane->formats,
+-						  output->format->format);
+-	if (!fmt) {
+-		weston_log("format %s not supported by output %s\n",
+-			   output->format->drm_format_name,
+-			   output->base.name);
+-		return;
+-	}
+-
+ 	/* HACK: Prefer valid modifiers when fb_modifiers is enabled.
+ 	 * Note: modifiers pointer is reassigned to local array, but
+ 	 * gbm_surface_create_with_modifiers copies the data, so this is safe.
+@@ -299,13 +299,52 @@ create_gbm_surface(struct gbm_device *gbm, struct drm_output *output)
+ 		modifiers = _modifiers;
+ 		num_modifiers = j;
+ 
+-		output->gbm_surface =
++		gbm_surface =
+ 			gbm_surface_create_with_modifiers(gbm,
+ 							  mode->width, mode->height,
+ 							  output->format->format,
+ 							  modifiers, num_modifiers);
+ 	}
+ 
++	/* We may allocate with no modifiers in the following situations:
++	 *
++	 * 1. the KMS driver does not support modifiers;
++	 * 2. if allocating with modifiers failed, what can happen when the KMS
++	 *    display device supports modifiers but the GBM driver does not,
++	 *    e.g. the old i915 Mesa driver.
++	 */
++	if (!gbm_surface)
++		gbm_surface = gbm_surface_create(gbm, mode->width, mode->height,
++						 output->format->format,
++						 output->gbm_bo_flags);
++
++	return gbm_surface;
++}
++
++/**
++ * create_gbm_surfaces - Create multiple GBM surfaces for multi-buffering
++ * @gbm: GBM device handle
++ * @output: Target DRM output
++ *
++ * Each GBM surface is paired with two render buffers (double buffering per surface).
++ * Return: true on success, false on failure
++ */
++static bool
++create_gbm_surfaces(struct gbm_device *gbm, struct drm_output *output)
++{
++	struct drm_plane *plane = output->scanout_handle->plane;
++	struct weston_drm_format *fmt;
++	unsigned int i;
++
++	fmt = weston_drm_format_array_find_format(&plane->formats,
++						  output->format->format);
++	if (!fmt) {
++		weston_log("format %s not supported by output %s\n",
++			   output->format->drm_format_name,
++			   output->base.name);
++		return false;
++	}
++
+ 	/*
+ 	 * If we cannot use modifiers to allocate the GBM surface and the GBM
+ 	 * device differs from the KMS display device (because we are rendering
+@@ -315,18 +354,23 @@ create_gbm_surface(struct gbm_device *gbm, struct drm_output *output)
+ 	if (gbm_device_get_fd(gbm) != output->device->kms_device->fd)
+ 		output->gbm_bo_flags |= GBM_BO_USE_LINEAR;
+ 
+-	/* We may allocate with no modifiers in the following situations:
+-	 *
+-	 * 1. the KMS driver does not support modifiers;
+-	 * 2. if allocating with modifiers failed, what can happen when the KMS
+-	 *    display device supports modifiers but the GBM driver does not,
+-	 *    e.g. the old i915 Mesa driver.
+-	 */
+-	if (!output->gbm_surface)
+-		output->gbm_surface = gbm_surface_create(gbm,
+-							 mode->width, mode->height,
+-							 output->format->format,
+-							 output->gbm_bo_flags);
++	/* Create multiple GBM surfaces for multi-buffering */
++	for (i = 0; i < output->num_surfaces; i++) {
++		output->gbm_surfaces[i] = create_gbm_surface(gbm, output, fmt);
++		if (!output->gbm_surfaces[i]) {
++			weston_log("failed to create gbm surface\n");
++			goto err;
++		}
++	}
++
++	return true;
++err:
++	for (i = 0; i < output->num_surfaces; i++) {
++		if (output->gbm_surfaces[i])
++			gbm_surface_destroy(output->gbm_surfaces[i]);
++		output->gbm_surfaces[i] = NULL;
++	}
++	return false;
+ }
+ 
+ enum format_alpha_required {
+@@ -538,23 +582,50 @@ drm_output_init_egl(struct drm_output *output, struct drm_backend *b)
+ 	options.area.height = mode->height;
+ 	options.fb_size.width = mode->width;
+ 	options.fb_size.height = mode->height;
++	options.window_for_legacy = NULL;
++	options.window_for_platform = NULL;
++	unsigned int i;
+ 
+-	assert(output->gbm_surface == NULL);
+-	create_gbm_surface(b->gbm, output);
+-	if (!output->gbm_surface) {
+-		weston_log("failed to create gbm surface\n");
++	output->current_image = 0;
++
++	if (!create_gbm_surfaces(b->gbm, output))
+ 		return -1;
+-	}
+ 
+-	options.window_for_legacy = (EGLNativeWindowType) output->gbm_surface;
+-	options.window_for_platform = output->gbm_surface;
+ 	if (renderer->gl->output_window_create(&output->base, &options) < 0) {
+ 		weston_log("failed to create gl renderer output state\n");
+-		gbm_surface_destroy(output->gbm_surface);
+-		output->gbm_surface = NULL;
++		drm_output_fini_egl(output);
+ 		return -1;
+ 	}
+ 
++	/* Each GBM surface is associated with two render buffers */
++	for (i = 0; i < output->num_images; i += 2) {
++		struct gbm_surface *gbm_surface = output->gbm_surfaces[i / 2];
++		options.window_for_legacy =
++			(EGLNativeWindowType) gbm_surface;
++		options.window_for_platform = gbm_surface;
++
++		output->renderbuffer[i] =
++			renderer->gl->create_buffer(&output->base,
++						    &options);
++		if (!output->renderbuffer[i]) {
++			weston_log("failed to create window surface\n");
++			drm_output_fini_egl(output);
++			return -1;
++		}
++
++		/* There are two buffers per surface, duplicate buffer to
++		 * share EGL surface (no ownership)
++		 */
++		output->renderbuffer[i + 1] =
++			renderer->gl->dup_buffer(&output->base,
++						 output->renderbuffer[i]);
++		if (!output->renderbuffer[i + 1]) {
++			weston_log("failed to dup window surface\n");
++			drm_output_fini_egl(output);
++			return -1;
++		}
++	}
++
+ 	drm_output_init_cursor_egl(output, b);
+ 
+ 	return 0;
+@@ -769,6 +840,7 @@ drm_output_fini_egl(struct drm_output *output)
+ {
+ 	struct drm_backend *b = output->backend;
+ 	const struct weston_renderer *renderer = b->compositor->renderer;
++	unsigned int i;
+ 
+ 	/* Destroying the GBM surface will destroy all our GBM buffers,
+ 	 * regardless of refcount. Ensure we destroy them here. */
+@@ -779,8 +851,16 @@ drm_output_fini_egl(struct drm_output *output)
+ 	}
+ 
+ 	renderer->gl->output_destroy(&output->base);
+-	gbm_surface_destroy(output->gbm_surface);
+-	output->gbm_surface = NULL;
++
++	/* Should be destroyed in the gl->output_destroy() */
++	for (i = 0; i < ARRAY_LENGTH(output->renderbuffer); i++)
++		output->renderbuffer[i] = NULL;
++
++	for (i = 0; i < output->num_surfaces; i++) {
++		if (output->gbm_surfaces[i])
++			gbm_surface_destroy(output->gbm_surfaces[i]);
++		output->gbm_surfaces[i] = NULL;
++	}
+ 	drm_output_fini_cursor_egl(output);
+ }
+ 
+@@ -809,13 +889,25 @@ drm_output_render_gl(struct drm_output_state *state, pixman_region32_t *damage)
+ {
+ 	struct drm_output *output = state->output;
+ 	struct drm_device *device = output->device;
++	struct weston_renderbuffer *renderbuffer = NULL;
++	struct gbm_surface *gbm_surface;
+ 	struct gbm_bo *bo;
+ 	struct drm_fb *ret;
+ 
++	/* Cycle through GBM surfaces for multi-buffering */
++	gbm_surface = output->gbm_surfaces[output->current_surface];
++
++	/* HACK: Renderbuffer is only used to pass EGL surface to renderer */
++	renderbuffer = output->renderbuffer[output->current_image];
++
++	/* Cycle through buffers to reduce tearing */
++	output->current_image = (output->current_image + 1) % output->num_images;
++	output->current_surface = output->current_image / 2;
++
+ 	output->base.compositor->renderer->repaint_output(&output->base,
+-							  damage, NULL);
++							  damage, renderbuffer);
+ 
+-	bo = gbm_surface_lock_front_buffer(output->gbm_surface);
++	bo = gbm_surface_lock_front_buffer(gbm_surface);
+ 	if (!bo) {
+ 		weston_log("failed to lock front buffer: %s\n",
+ 			   strerror(errno));
+@@ -827,10 +919,10 @@ drm_output_render_gl(struct drm_output_state *state, pixman_region32_t *damage)
+ 	ret = drm_fb_get_from_bo(bo, device, BUFFER_GBM_SURFACE);
+ 	if (!ret) {
+ 		weston_log("failed to get drm_fb for bo\n");
+-		gbm_surface_release_buffer(output->gbm_surface, bo);
++		gbm_surface_release_buffer(gbm_surface, bo);
+ 		return NULL;
+ 	}
+-	ret->gbm_surface = output->gbm_surface;
++	ret->gbm_surface = gbm_surface;
+ 
+ 	return ret;
+ }
+@@ -871,6 +963,7 @@ drm_output_render_vulkan(struct drm_output_state *state, pixman_region32_t *dama
+ 		return NULL;
+ 	}
+ 
++	/* Cycle through buffers to reduce tearing. */
+ 	output->current_image = (output->current_image + 1) % ARRAY_LENGTH(output->renderbuffer);
+ 
+ 	return ret;
+diff --git a/libweston/backend-drm/drm-internal.h b/libweston/backend-drm/drm-internal.h
+index d5185edfd..73d120a68 100644
+--- a/libweston/backend-drm/drm-internal.h
++++ b/libweston/backend-drm/drm-internal.h
+@@ -134,6 +134,8 @@
+ /* Minimum interval between hotplug update requests (ms) to avoid glitches */
+ #define DRM_HOTPLUG_DEBOUNCE_MS	1000
+ 
++#define DRM_MAX_BUFFERS		16
++
+ /**
+  * Represents the values of an enum-type KMS property
+  */
+@@ -684,8 +686,7 @@ struct drm_output {
+ 	struct drm_plane_handle *cursor_handle;
+ 	int current_cursor;
+ 
+-	struct gbm_surface *gbm_surface;
+-	struct linux_dmabuf_memory *linux_dmabuf_memory[2];
++	struct linux_dmabuf_memory *linux_dmabuf_memory[DRM_MAX_BUFFERS];
+ 	const struct pixel_format_info *format;
+ 	uint32_t gbm_bo_flags;
+ 
+@@ -711,9 +712,15 @@ struct drm_output {
+ 	/* only set when a writeback screenshot is ongoing */
+ 	struct drm_writeback_state *wb_state;
+ 
+-	struct drm_fb *dumb[2];
+-	weston_renderbuffer_t renderbuffer[2];
++	/* Two buffers per surface */
++	struct gbm_surface *gbm_surfaces[DRM_MAX_BUFFERS / 2];
++	int current_surface;
++	unsigned int num_surfaces;
++
++	struct drm_fb *dumb[DRM_MAX_BUFFERS];
++	struct weston_renderbuffer *renderbuffer[DRM_MAX_BUFFERS];
+ 	int current_image;
++	unsigned int num_images;
+ 
+ 	struct wl_event_source *pageflip_timer;
+ 
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index ccc9fd3ba..99f4f0208 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -540,13 +540,15 @@ drm_output_render_pixman(struct drm_output_state *state,
+ {
+ 	struct drm_output *output = state->output;
+ 	struct weston_compositor *ec = output->base.compositor;
+-
+-	output->current_image ^= 1;
++	struct drm_fb *fb;
+ 
+ 	ec->renderer->repaint_output(&output->base, damage,
+ 				     output->renderbuffer[output->current_image]);
++	fb = drm_fb_ref(output->dumb[output->current_image]);
+ 
+-	return drm_fb_ref(output->dumb[output->current_image]);
++	/* Cycle through buffers to mitigate screen tearing (bounds-safe) */
++	output->current_image = (output->current_image + 1) % output->num_images;
++	return fb;
+ }
+ 
+ void
+@@ -2128,7 +2130,7 @@ drm_output_init_pixman(struct drm_output *output, struct drm_backend *b)
+ 		goto err;
+ 
+ 	/* FIXME error checking */
+-	for (i = 0; i < ARRAY_LENGTH(output->dumb); i++) {
++	for (i = 0; i < output->num_images; i++) {
+ 		output->dumb[i] = drm_fb_create_dumb(device, w, h,
+ 						     options.format->format);
+ 		if (!output->dumb[i])
+@@ -2181,8 +2183,11 @@ drm_output_fini_pixman(struct drm_output *output)
+ 	}
+ 
+ 	for (i = 0; i < ARRAY_LENGTH(output->dumb); i++) {
+-		renderer->destroy_renderbuffer(output->renderbuffer[i]);
+-		drm_fb_unref(output->dumb[i]);
++		if (output->dumb[i])
++			drm_fb_unref(output->dumb[i]);
++		if (output->renderbuffer[i])
++			renderer->destroy_renderbuffer(output->renderbuffer[i]);
++
+ 		output->dumb[i] = NULL;
+ 		output->renderbuffer[i] = NULL;
+ 	}
+@@ -3693,6 +3698,7 @@ drm_output_create(struct weston_backend *backend, const char *name)
+ 	struct drm_backend *b = container_of(backend, struct drm_backend, base);
+ 	struct drm_device *device;
+ 	struct drm_output *output;
++	const char *env;
+ 
+ 	device = drm_device_find_by_output(b->compositor, name);
+ 	if (!device)
+@@ -3712,6 +3718,17 @@ drm_output_create(struct weston_backend *backend, const char *name)
+ 	output->gbm_bo_flags = GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING;
+ #endif
+ 
++	env = getenv("WESTON_DRM_MIN_BUFFERS");
++	if (env)
++		output->num_images = atoi(env);
++
++	/* There are two buffers per surface */
++	output->num_surfaces = (output->num_images + 1) / 2;
++	output->num_surfaces = MIN(MAX(output->num_surfaces, 1),
++				   ARRAY_LENGTH(output->gbm_surfaces));
++	output->num_images = output->num_surfaces * 2;
++	weston_log("%s using %d buffers\n", name, output->num_images);
++
+ 	weston_output_init(&output->base, b->compositor, name);
+ 
+ 	output->base.enable = drm_output_enable;
+diff --git a/libweston/renderer-gl/gl-renderer.c b/libweston/renderer-gl/gl-renderer.c
+index 3390b29f7..5811b4d15 100644
+--- a/libweston/renderer-gl/gl-renderer.c
++++ b/libweston/renderer-gl/gl-renderer.c
+@@ -160,6 +160,11 @@ struct gl_renderbuffer {
+ 
+ 	/* Needs full buffer clear */
+ 	bool full_clear_needed;
++
++	EGLDisplay egl_display;
++	EGLSurface egl_surface;
++	/* Whether this renderbuffer owns the EGL surface (should destroy it) */
++	bool own_surface;
+ };
+ 
+ struct gl_output_state {
+@@ -169,6 +174,7 @@ struct gl_output_state {
+ 	float y_flip;
+ 
+ 	EGLSurface egl_surface;
++	EGLSurface default_egl_surface;
+ 
+ 	struct gl_border_image borders_pending[4];
+ 	struct gl_border_image borders_current[4];
+@@ -879,6 +885,10 @@ gl_renderer_destroy_renderbuffer(weston_renderbuffer_t weston_renderbuffer)
+ 	if (rb->type == RENDERBUFFER_DMABUF)
+ 		rb->dmabuf.memory->destroy(rb->dmabuf.memory);
+ 
++	if (rb->own_surface)
++		weston_platform_destroy_egl_surface(rb->egl_display,
++						    rb->egl_surface);
++
+ 	free(rb);
+ }
+ 
+@@ -944,6 +954,13 @@ gl_renderer_get_renderbuffer_window(struct weston_output *output)
+ 
+ 	wl_list_for_each(rb, &go->renderbuffer_list, link) {
+ 		if (rb->type == RENDERBUFFER_WINDOW) {
++			/* Skip renderbuffers for other windows when using
++			 * multi-buffering
++			 */
++			if (go->default_egl_surface == EGL_NO_SURFACE &&
++			    rb->egl_surface != go->egl_surface)
++				continue;
++
+ 			/* Count window renderbuffers, age them, */
+ 			count++;
+ 			rb->window.age++;
+@@ -3220,6 +3237,18 @@ gl_renderer_repaint_output(struct weston_output *output,
+ 	area_y = is_y_flipped(go) ?
+ 		go->fb_size.height - go->area.height - go->area.y : go->area.y;
+ 
++	go->egl_surface = go->default_egl_surface;
++	if (renderbuffer) {
++		rb = (struct gl_renderbuffer *) renderbuffer;
++		if (rb->egl_surface != EGL_NO_SURFACE) {
++			/* HACK: Renderbuffer is only used to pass EGL surface
++			 * to renderer
++			 */
++			go->egl_surface = rb->egl_surface;
++			renderbuffer = NULL;
++		}
++	}
++
+ 	if (use_output(output) < 0)
+ 		return;
+ 
+@@ -5039,7 +5068,8 @@ static int
+ gl_renderer_output_create(struct weston_output *output,
+ 			  EGLSurface surface,
+ 			  const struct weston_size *fb_size,
+-			  const struct weston_geometry *area)
++			  const struct weston_geometry *area,
++			  const bool y_flip)
+ {
+ 	struct gl_renderer *gr = get_renderer(output->compositor);
+ 	struct gl_output_state *go;
+@@ -5051,8 +5081,9 @@ gl_renderer_output_create(struct weston_output *output,
+ 	if (go == NULL)
+ 		return -1;
+ 
++	go->default_egl_surface = surface;
+ 	go->egl_surface = surface;
+-	go->y_flip = surface == EGL_NO_SURFACE ? 1.0f : -1.0f;
++	go->y_flip = y_flip ? -1.0f : 1.0f;
+ 
+ 	if (!setup_shader_blending_or_shadow(gr, output, go)) {
+ 		free(go);
+@@ -5095,6 +5126,69 @@ gl_renderer_output_create(struct weston_output *output,
+ 	return 0;
+ }
+ 
++static struct weston_renderbuffer *
++gl_renderer_create_renderbuffer_egl(struct weston_output *output,
++				    EGLSurface egl_surface, bool own_surface)
++{
++	struct weston_compositor *ec = output->compositor;
++	struct gl_renderer *gr = get_renderer(ec);
++	struct gl_renderbuffer *rb;
++
++	if (egl_surface == EGL_NO_SURFACE) {
++		weston_log("no egl surface\n");
++		return NULL;
++	}
++
++	rb = xzalloc(sizeof(*rb));
++
++	rb->egl_surface = egl_surface;
++	rb->egl_display = gr->egl_display;
++	rb->own_surface = own_surface;
++	gl_renderbuffer_init(rb, RENDERBUFFER_WINDOW, 0, NULL, NULL, output);
++
++	return (weston_renderbuffer_t) rb;
++}
++
++/**
++ * gl_renderer_create_buffer_egl - Create window-type renderbuffer with EGL surface
++ * @output: Target weston output
++ * @options: Output options (EGL window handle, size, format, etc.)
++ *
++ * Creates a renderbuffer that owns the EGL surface (destroys it on cleanup).
++ * Return: Valid renderbuffer on success; NULL on failure.
++ */
++static struct weston_renderbuffer *
++gl_renderer_create_buffer_egl(struct weston_output *output,
++			      const struct gl_renderer_output_options *options)
++{
++	struct weston_compositor *ec = output->compositor;
++	struct gl_renderer *gr = get_renderer(ec);
++	EGLSurface egl_surface;
++	egl_surface = gl_renderer_create_window_surface(gr,
++						  options->window_for_legacy,
++						  options->window_for_platform,
++						  options->formats,
++						  options->formats_count);
++	return gl_renderer_create_renderbuffer_egl(output, egl_surface, true);
++}
++
++/**
++ * gl_renderer_dup_buffer_egl - Duplicate renderbuffer (share EGL surface)
++ * @output: Target weston output
++ * @renderbuffer: Original renderbuffer to duplicate
++ *
++ * Duplicates a renderbuffer that shares the EGL surface (no ownership, avoids double-free).
++ * Return: Valid renderbuffer on success; NULL on failure.
++ */
++static struct weston_renderbuffer *
++gl_renderer_dup_buffer_egl(struct weston_output *output,
++			   struct weston_renderbuffer *renderbuffer)
++{
++	struct gl_renderbuffer *rb = (struct gl_renderbuffer *) renderbuffer;
++	EGLSurface egl_surface = rb->egl_surface;
++	return gl_renderer_create_renderbuffer_egl(output, egl_surface, false);
++}
++
+ static int
+ gl_renderer_output_window_create(struct weston_output *output,
+ 				 const struct gl_renderer_output_options *options)
+@@ -5104,6 +5198,9 @@ gl_renderer_output_window_create(struct weston_output *output,
+ 	EGLSurface egl_surface = EGL_NO_SURFACE;
+ 	int ret;
+ 
++	if (!options->window_for_legacy && !options->window_for_platform)
++		goto create_output;
++
+ 	egl_surface = gl_renderer_create_window_surface(gr,
+ 							options->window_for_legacy,
+ 							options->window_for_platform,
+@@ -5114,9 +5211,10 @@ gl_renderer_output_window_create(struct weston_output *output,
+ 		return -1;
+ 	}
+ 
++create_output:
+ 	ret = gl_renderer_output_create(output, egl_surface,
+-					&options->fb_size, &options->area);
+-	if (ret < 0)
++					&options->fb_size, &options->area, true);
++	if (ret < 0 && egl_surface != EGL_NO_SURFACE)
+ 		weston_platform_destroy_egl_surface(gr->egl_display, egl_surface);
+ 
+ 	return ret;
+@@ -5137,7 +5235,7 @@ gl_renderer_output_fbo_create(struct weston_output *output,
+ 			      const struct gl_renderer_fbo_options *options)
+ {
+ 	return gl_renderer_output_create(output, EGL_NO_SURFACE,
+-					&options->fb_size, &options->area);
++					&options->fb_size, &options->area, false);
+ }
+ 
+ #ifdef HAVE_GBM
+@@ -5230,6 +5328,9 @@ gl_renderer_output_destroy(struct weston_output *output)
+ 		if (go->borders_tex[side])
+ 			gl_texture_fini(&go->borders_tex[side]);
+ 
++	if (!go)
++		return;
++
+ 	if (shadow_exists(go))
+ 		gl_fbo_texture_fini(&go->shadow_fb, &go->shadow_tex);
+ 
+@@ -5238,9 +5339,9 @@ gl_renderer_output_destroy(struct weston_output *output)
+ 	eglMakeCurrent(gr->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+ 		       gr->egl_context);
+ 
+-	if (go->egl_surface != EGL_NO_SURFACE)
++	if (go->default_egl_surface != EGL_NO_SURFACE)
+ 		weston_platform_destroy_egl_surface(gr->egl_display,
+-						    go->egl_surface);
++						    go->default_egl_surface);
+ 
+ 	if (!wl_list_empty(&go->timeline_render_point_list))
+ 		weston_log("warning: discarding pending timeline render"
+@@ -5973,6 +6074,8 @@ gl_renderer_setup(struct weston_compositor *ec)
+ 
+ WL_EXPORT struct gl_renderer_interface gl_renderer_interface = {
+ 	.display_create = gl_renderer_display_create,
++	.create_buffer = gl_renderer_create_buffer_egl,
++	.dup_buffer = gl_renderer_dup_buffer_egl,
+ 	.output_window_create = gl_renderer_output_window_create,
+ 	.get_supported_rendering_formats = gl_renderer_get_supported_rendering_formats,
+ 	.output_fbo_create = gl_renderer_output_fbo_create,
+diff --git a/libweston/renderer-gl/gl-renderer.h b/libweston/renderer-gl/gl-renderer.h
+index 2afb9a953..145d3b9ad 100644
+--- a/libweston/renderer-gl/gl-renderer.h
++++ b/libweston/renderer-gl/gl-renderer.h
+@@ -128,6 +128,28 @@ struct gl_renderer_interface {
+ 	int (*display_create)(struct weston_compositor *ec,
+ 			      const struct gl_renderer_display_options *options);
+ 
++	/**
++	 * create_buffer - Create window-type renderbuffer with EGL surface
++	 * @output: Target weston output
++	 * @options: Output options (EGL window handle, size, format, etc.)
++	 *
++	 * Creates a renderbuffer that owns the EGL surface (destroys it on cleanup).
++	 * Return: Valid renderbuffer on success; NULL on failure.
++	 */
++	struct weston_renderbuffer *(*create_buffer)(struct weston_output *output,
++						     const struct gl_renderer_output_options *options);
++
++	/**
++	 * dup_buffer - Duplicate renderbuffer (share EGL surface)
++	 * @output: Target weston output
++	 * @renderbuffer: Original renderbuffer to duplicate
++	 *
++	 * Duplicates a renderbuffer that shares the EGL surface (no ownership, avoids double-free).
++	 * Return: Valid renderbuffer on success; NULL on failure.
++	 */
++	struct weston_renderbuffer *(*dup_buffer)(struct weston_output *output,
++						  struct weston_renderbuffer *renderbuffer);
++
+ 	/**
+ 	 * Attach GL-renderer to the output with a native window
+ 	 *

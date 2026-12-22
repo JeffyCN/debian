@@ -1,0 +1,119 @@
+From d971e73208abfffebae21fb1263f885b7604a9d0 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 21 Feb 2025 16:06:42 +0800
+Subject: [PATCH] desktop-shell: Improve command parsing with quotes and escape
+
+Add support for quoted arguments and escape characters in command-line
+parsing, allowing spaces and special characters within arguments.
+
+Tested on RK3588 EVB with:
+weston.ini:
+[launcher]
+icon=/usr/share/icons/icon_camera.png
+path=/usr/bin/weston-player 'v4l2src ! waylandsink'
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ shared/process-util.c | 63 ++++++++++++++++++++++++++++++-------------
+ 1 file changed, 44 insertions(+), 19 deletions(-)
+
+diff --git a/shared/process-util.c b/shared/process-util.c
+index fe895d234..80753029c 100644
+--- a/shared/process-util.c
++++ b/shared/process-util.c
+@@ -176,6 +176,13 @@ custom_env_add_from_exec_string(struct custom_env *env, const char *exec_str)
+ {
+ 	char *dup_path = strdup(exec_str);
+ 	char *start = dup_path;
++	char *p;
++
++	bool in_quote = false;
++	bool in_escape = false;
++	bool in_token = false;
++	char quote_char = 0;
++	char *tok_start, *dst;
+ 
+ 	assert(dup_path);
+ 
+@@ -186,11 +193,10 @@ custom_env_add_from_exec_string(struct custom_env *env, const char *exec_str)
+ 	 * "meh" should be executed with "argh" as its first argument */
+ 	while (*start) {
+ 		char *k = NULL, *v = NULL;
+-		char *p;
+ 
+ 		/* Leaves us with "foo\0bar  baz=quux meh argh", with k pointing
+ 		 * to "foo" and v pointing to "bar  baz=quux meh argh" */
+-		for (p = start; *p && !isspace(*p); p++) {
++		for (p = start; *p && !isspace((unsigned char)*p); p++) {
+ 			if (*p == '=') {
+ 				*p++ = '\0';
+ 				k = start;
+@@ -206,31 +212,50 @@ custom_env_add_from_exec_string(struct custom_env *env, const char *exec_str)
+ 		 * with NUL, to give us "foo\0bar\0\0baz=quux meh argh".
+ 		 * k will point to "foo", v will point to "bar", and
+ 		 * start will point to "baz=quux meh argh". */
+-		while (*p && !isspace(*p))
++		while (*p && !isspace((unsigned char)*p))
+ 			p++;
+-		while (*p && isspace(*p))
++		while (*p && isspace((unsigned char)*p))
+ 			*p++ = '\0';
+ 		start = p;
+ 
+ 		custom_env_set_env_var(env, k, v);
+ 	}
+ 
+-	/* Now build the argv array by splitting on spaces */
+-	while (*start) {
+-		char *p;
+-		bool valid = false;
+-
+-		for (p = start; *p && !isspace(*p); p++)
+-			valid = true;
+-
+-		if (!valid)
+-			break;
+-
+-		while (*p && isspace(*p))
+-			*p++ = '\0';
++	/* Build argv in-place (output is never longer than input),
++	 * supporting POSIX single/double quotes and backslash escapes. */
++	tok_start = start;
++	dst = start;
++	for (const char *s = start; *s != '\0'; s++) {
++		if (in_escape) {
++			*dst++ = *s;
++			in_escape = false;
++			in_token = true;
++		} else if (*s == '\\' && !(in_quote && quote_char == '\'')) {
++			in_escape = true;
++			in_token = true;
++		} else if (!in_quote && (*s == '\'' || *s == '"')) {
++			in_quote = true;
++			quote_char = *s;
++			in_token = true;
++		} else if (in_quote && *s == quote_char) {
++			in_quote = false;
++		} else if (!in_quote && isspace((unsigned char)*s)) {
++			if (in_token) {
++				*dst = '\0';
++				custom_env_add_arg(env, tok_start);
++				tok_start = dst + 1;
++				dst = tok_start;
++				in_token = false;
++			}
++		} else {
++			*dst++ = *s;
++			in_token = true;
++		}
++	}
+ 
+-		custom_env_add_arg(env, start);
+-		start = p;
++	if (in_token) {
++		*dst = '\0';
++		custom_env_add_arg(env, tok_start);
+ 	}
+ 
+ 	free(dup_path);

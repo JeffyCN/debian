@@ -1,0 +1,40 @@
+From beed00ede0603dcb1710cecfbfc89277ef7a1dd6 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 7 Apr 2026 10:57:57 +0800
+Subject: [PATCH] compositor: Notify output resized when size changed
+
+Emit output_resized_signal when output transform/scale changes cause
+effective size change, ensuring clients receive updated dimensions.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/compositor.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 2ef5d1cf4..3f970c32f 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -7600,6 +7600,9 @@ weston_output_update_matrix(struct weston_output *output)
+ static void
+ weston_output_transform_scale_init(struct weston_output *output, uint32_t transform, uint32_t scale)
+ {
++	int32_t old_width = output->width;
++	int32_t old_height = output->height;
++
+ 	output->transform = transform;
+ 	output->native_scale = scale;
+ 	assert(output->current_scale > 0);
+@@ -7608,6 +7611,11 @@ weston_output_transform_scale_init(struct weston_output *output, uint32_t transf
+ 					output->current_mode->width,
+ 					output->current_mode->height,
+ 					transform, scale);
++
++	/* Notify resized signal when effective output size changes */
++	if (output->enabled &&
++	    (output->width != old_width || output->height != old_height))
++		wl_signal_emit(&output->compositor->output_resized_signal, output);
+ }
+ 
+ static void

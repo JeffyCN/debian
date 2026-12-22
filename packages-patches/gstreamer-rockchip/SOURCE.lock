@@ -3,4 +3,4 @@ ORIGIN_TYPE=github
 SOURCE_URL=https://github.com/JeffyCN/mirrors
 SRCREV=f8fe4e36d9979390c2ee25e8395d1e4556ed3d18
 BRANCH=gstreamer-rockchip
-UPSTREAM_VER=1.14
+UPSTREAM_VER=1.28.10

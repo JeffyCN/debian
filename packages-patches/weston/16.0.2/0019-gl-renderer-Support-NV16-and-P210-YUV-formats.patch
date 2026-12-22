@@ -1,0 +1,64 @@
+From c76b33c96acc34c93500498698b1b53aa02c7c7a Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 09:20:00 +0800
+Subject: [PATCH] gl-renderer: Support NV16 and P210 YUV formats
+
+Support NV16 and P210 YUV dmabuf formats in gl-renderer:
+- Add NV16 to the GL renderer YUV format table.
+- Add DRM_FORMAT_P210 to the pixel-format table (4:2:2, hsub 2, vsub 1)
+  so the compositor advertises it through wl_shm and zwp_linux_dmabuf,
+  and to the GL renderer yuv_formats table (R16 + GR1616 planes) so P210
+  buffers can be composited.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/pixel-formats.c           | 7 +++++++
+ libweston/renderer-gl/gl-renderer.c | 9 +++++++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/libweston/pixel-formats.c b/libweston/pixel-formats.c
+index e36606626..bb1739868 100644
+--- a/libweston/pixel-formats.c
++++ b/libweston/pixel-formats.c
+@@ -789,6 +789,13 @@ static const struct pixel_format_info pixel_format_table[] = {
+ 		.hsub = 2,
+ 		.vsub = 2,
+ 	},
++	{
++		DRM_FORMAT(P210),
++		COLOR_MODEL(YUV),
++		.num_planes = 2,
++		.hsub = 2,
++		.vsub = 1,
++	},
+ 	{
+ 		DRM_FORMAT(P012),
+ 		COLOR_MODEL(YUV),
+diff --git a/libweston/renderer-gl/gl-renderer.c b/libweston/renderer-gl/gl-renderer.c
+index 4bcfd16fd..8a1efe119 100644
+--- a/libweston/renderer-gl/gl-renderer.c
++++ b/libweston/renderer-gl/gl-renderer.c
+@@ -623,6 +623,14 @@ static const struct yuv_format_descriptor yuv_formats[] = {
+ 			YUV_PLANE(R16, 0, R000),
+ 			YUV_PLANE(GR1616, 1, RG00)
+ 		}
++	}, {
++		.format = DRM_FORMAT_P210,
++		.output_planes = 2,
++		.shader_variant = SHADER_VARIANT_Y_UV,
++		{
++			YUV_PLANE(R16, 0, R000),
++			YUV_PLANE(GR1616, 1, RG00)
++		}
+ 	}, {
+ 		.format = DRM_FORMAT_YUV420,
+ 		.output_planes = 3,
+@@ -4220,6 +4228,7 @@ gl_renderer_query_dmabuf_formats(struct weston_compositor *wc,
+ 		DRM_FORMAT_XRGB8888,
+ 		DRM_FORMAT_YUYV,
+ 		DRM_FORMAT_NV12,
++		DRM_FORMAT_NV16,
+ 		DRM_FORMAT_YUV420,
+ 		DRM_FORMAT_YUV422,
+ 		DRM_FORMAT_YUV444,

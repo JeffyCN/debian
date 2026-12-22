@@ -1,0 +1,181 @@
+From a9e0dcb3fa870f8464df0cbee42d8e23d847818a Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 20 Dec 2023 09:24:31 +0800
+Subject: [PATCH] HACK: gl-renderer: Add GBM fallback for unsupported
+ surfaceless platform
+
+Add GBM platform fallback when surfaceless EGL platform is not supported.
+Create GBM device automatically if not provided by caller.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/renderer-gl/egl-glue.c             |  8 +++
+ libweston/renderer-gl/gl-renderer-internal.h |  4 ++
+ libweston/renderer-gl/gl-renderer.c          | 52 ++++++++++++++++++--
+ libweston/renderer-gl/meson.build            |  3 +-
+ 4 files changed, 63 insertions(+), 4 deletions(-)
+
+diff --git a/libweston/renderer-gl/egl-glue.c b/libweston/renderer-gl/egl-glue.c
+index f26852923..d2803f198 100644
+--- a/libweston/renderer-gl/egl-glue.c
++++ b/libweston/renderer-gl/egl-glue.c
+@@ -733,6 +733,14 @@ gl_renderer_setup_egl_client_extensions(struct gl_renderer *gr)
+ 		return -1;
+ 	}
+ 
++	/* HACK: Fallback to GBM platform if surfaceless is not supported */
++	if (gr->platform == EGL_PLATFORM_SURFACELESS_MESA) {
++		gr->platform = EGL_PLATFORM_GBM_KHR;
++		weston_log("Warn: EGL does not support %s platform, try GBM\n",
++			   platform);
++		return gl_renderer_setup_egl_client_extensions(gr);
++	}
++
+ 	/* at this point we definitely have some platform extensions but
+ 	 * haven't found the supplied platform, so chances are it's
+ 	 * not supported. */
+diff --git a/libweston/renderer-gl/gl-renderer-internal.h b/libweston/renderer-gl/gl-renderer-internal.h
+index 5798c02b7..b67555962 100644
+--- a/libweston/renderer-gl/gl-renderer-internal.h
++++ b/libweston/renderer-gl/gl-renderer-internal.h
+@@ -62,6 +62,7 @@
+ #include <time.h>
+ 
+ #include <wayland-util.h>
++#include <gbm.h>
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+ #include <GLES2/gl2.h>
+@@ -579,6 +580,9 @@ struct gl_renderer {
+ 	struct weston_log_scope *shader_scope;
+ 
+ 	struct dmabuf_allocator *allocator;
++
++	int drm_fd;
++	struct gbm_device *gbm;
+ };
+ 
+ static inline uint32_t
+diff --git a/libweston/renderer-gl/gl-renderer.c b/libweston/renderer-gl/gl-renderer.c
+index 8a1efe119..216ae5256 100644
+--- a/libweston/renderer-gl/gl-renderer.c
++++ b/libweston/renderer-gl/gl-renderer.c
+@@ -45,6 +45,8 @@
+ 
+ #include <libweston/linalg-4.h>
+ 
++#include <xf86drm.h>
++
+ #include "linux-sync-file.h"
+ #include "timeline.h"
+ 
+@@ -5307,6 +5309,11 @@ gl_renderer_destroy(struct weston_compositor *ec)
+ 	if (gr->debug_mode_binding)
+ 		weston_binding_destroy(gr->debug_mode_binding);
+ 
++	if (gr->gbm) {
++		gbm_device_destroy(gr->gbm);
++		close(gr->drm_fd);
++	}
++
+ 	weston_log_scope_destroy(gr->shader_scope);
+ 	weston_log_scope_destroy(gr->extensions_scope);
+ 	weston_log_scope_destroy(gr->paint_node_scope);
+@@ -5351,6 +5358,8 @@ gl_renderer_display_create(struct weston_compositor *ec,
+ 			   const struct gl_renderer_display_options *options)
+ {
+ 	struct gl_renderer *gr;
++	EGLint egl_surface_type = options->egl_surface_type;
++	void *egl_native_display = options->egl_native_display;
+ 	const struct pixel_format_info *info;
+ 	int ret, nformats, i, j;
+ 	bool supported;
+@@ -5372,6 +5381,33 @@ gl_renderer_display_create(struct weston_compositor *ec,
+ 	if (gl_renderer_setup_egl_client_extensions(gr) < 0)
+ 		goto fail;
+ 
++	/* HACK: Create GBM device if using GBM platform and none provided */
++	if (gr->platform == EGL_PLATFORM_GBM_KHR) {
++		/* GBM requires window surface */
++		if (!egl_surface_type)
++			egl_surface_type = EGL_WINDOW_BIT;
++
++		if (!egl_native_display) {
++			gr->drm_fd = drmOpen("rockchip", NULL);
++			if (gr->drm_fd >= 0)
++				fcntl(gr->drm_fd, F_SETFD, FD_CLOEXEC);
++			if (gr->drm_fd < 0)
++				gr->drm_fd = open("/dev/dri/card0",
++						  O_RDWR | O_CLOEXEC);
++			if (gr->drm_fd < 0)
++				goto fail;
++
++			gr->gbm = gbm_create_device(gr->drm_fd);
++			if (!gr->gbm) {
++				weston_log("Error: Failed to create GBM device\n");
++				close(gr->drm_fd);
++				goto fail;
++			}
++
++			egl_native_display = gr->gbm;
++		}
++	}
++
+ 	gr->base.repaint_output = gl_renderer_repaint_output;
+ 	gr->base.resize_output = gl_renderer_resize_output;
+ 	gr->base.create_renderbuffer = gl_renderer_create_renderbuffer;
+@@ -5386,10 +5422,15 @@ gl_renderer_display_create(struct weston_compositor *ec,
+ 	gr->base.output_set_border = gl_renderer_output_set_border;
+ 	gr->base.type = WESTON_RENDERER_GL;
+ 
+-	if (gl_renderer_setup_egl_display(gr, options->egl_native_display) < 0)
++	if (gl_renderer_setup_egl_display(gr, egl_native_display) < 0)
+ 		goto fail;
+ 
+-	gr->allocator = gl_renderer_allocator_create(gr, options);
++	{
++		struct gl_renderer_display_options alloc_opts = *options;
++		alloc_opts.egl_platform = gr->platform;
++		alloc_opts.egl_native_display = egl_native_display;
++		gr->allocator = gl_renderer_allocator_create(gr, &alloc_opts);
++	}
+ 	if (!gr->allocator)
+ 		weston_log("failed to initialize allocator\n");
+ 
+@@ -5416,7 +5457,7 @@ gl_renderer_display_create(struct weston_compositor *ec,
+ 	if (!gl_features_has(gr, FEATURE_NO_CONFIG_CONTEXT)) {
+ 		gr->egl_config =
+ 			gl_renderer_get_egl_config(gr,
+-						   options->egl_surface_type,
++						   egl_surface_type,
+ 						   options->formats,
+ 						   options->formats_count);
+ 		if (gr->egl_config == EGL_NO_CONFIG_KHR) {
+@@ -5542,6 +5583,11 @@ fail_terminate:
+ 	weston_drm_format_array_fini(&gr->supported_dmabuf_formats);
+ 	eglTerminate(gr->egl_display);
+ fail:
++	if (gr->gbm) {
++		gbm_device_destroy(gr->gbm);
++		close(gr->drm_fd);
++	}
++
+ 	weston_log_scope_destroy(gr->shader_scope);
+ 	weston_log_scope_destroy(gr->extensions_scope);
+ 	weston_log_scope_destroy(gr->paint_node_scope);
+diff --git a/libweston/renderer-gl/meson.build b/libweston/renderer-gl/meson.build
+index 4614cf86f..cb6eb42e4 100644
+--- a/libweston/renderer-gl/meson.build
++++ b/libweston/renderer-gl/meson.build
+@@ -33,8 +33,9 @@ srcs_renderer_gl = [
+ deps_renderer_gl = [
+ 	dep_libm,
+ 	dep_pixman,
++	dep_gbm,
++	dep_libdrm,
+ 	dep_libweston_private,
+-	dep_libdrm_headers,
+ 	dep_vertex_clipping
+ ]
+ 

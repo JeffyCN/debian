@@ -1,0 +1,110 @@
+From 39f44b7c016a13d6d30b35c54473b65fd2341980 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 3 Jul 2020 12:37:37 +0800
+Subject: [PATCH] backend-drm: Guard the plane state reuse
+
+Guard the plane state reuse between repaints: the reuse is refused for
+a cancelled repaint set and after a plane reset, and verified before the
+previous state is duplicated.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/backend-drm/drm.c           | 11 +++++++
+ libweston/backend-drm/state-propose.c | 47 +++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index e8c77210b..16630998d 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -1301,6 +1301,17 @@ drm_repaint_cancel_device(struct drm_device *device)
+ 	device->will_repaint = false;
+ 	pending_state = device->repaint_data;
+ 	if (pending_state) {
++		struct drm_output_state *output_state;
++
++		/* The proposals of this pending state are dropped
++		 * without being applied: a paint node may point at
++		 * a plane only its proposal had, so the next repaint
++		 * must not reuse the state that was current before
++		 * it. */
++		wl_list_for_each(output_state,
++				 &pending_state->output_list, link)
++			output_state->output->force_rebuild_state = true;
++
+ 		drm_pending_state_free(pending_state);
+ 		drm_debug(b, "[repaint] cancel pending_state %p\n", pending_state);
+ 		device->repaint_data = NULL;
+diff --git a/libweston/backend-drm/state-propose.c b/libweston/backend-drm/state-propose.c
+index 7ebadff66..2f93ed5bc 100644
+--- a/libweston/backend-drm/state-propose.c
++++ b/libweston/backend-drm/state-propose.c
+@@ -1158,6 +1158,15 @@ drm_output_propose_state_try_reuse(struct weston_output *output_base,
+ 		return NULL;
+ 	}
+ 
++	/* A disabled previous state carries no plane handles, so its
++	 * duplicate would have no plane states at all, and the paint
++	 * nodes of the planes used before the disable would find no
++	 * state. */
++	if (output->state_cur->dpms != WESTON_DPMS_ON) {
++		debug_propose_fail(output, mode, "previous state is not active");
++		return NULL;
++	}
++
+ 	if (output_base->paint_node_changes & ~WESTON_PAINT_NODE_BUFFER_DIRTY) {
+ 		debug_propose_fail(output, mode, "state is outdated");
+ 		return NULL;
+@@ -1168,6 +1177,40 @@ drm_output_propose_state_try_reuse(struct weston_output *output_base,
+ 		return NULL;
+ 	}
+ 
++	/* The paint nodes can name planes the last applied state does
++	 * not have: a proposal that was dropped after a sibling
++	 * output failed leaves them pointing at a plane only that
++	 * proposal had. Refuse the reuse then. */
++	wl_list_for_each(pnode, &output_base->paint_node_z_order_list,
++			 z_order_link) {
++		struct drm_plane *plane;
++
++		if (pnode->plane == &output_base->primary_plane)
++			continue;
++		plane = (struct drm_plane *) pnode->plane;
++		if (!drm_output_state_get_existing_plane(output->state_cur,
++							 plane)) {
++			debug_propose_fail(output, mode,
++					   "paint node plane is not in the previous state");
++			return NULL;
++		}
++	}
++
++	/* The renderer state drop below dereferences the scanout
++	 * plane state of the previous state. */
++	if (output->state_cur->mode != DRM_OUTPUT_PROPOSE_STATE_PLANES_ONLY) {
++		struct drm_plane *scanout_plane = output->scanout_handle->plane;
++		struct drm_plane_state *scanout =
++			drm_output_state_get_existing_plane(output->state_cur,
++							    scanout_plane);
++
++		if (!scanout || !scanout->fb) {
++			debug_propose_fail(output, mode,
++					   "no scanout plane in the previous state");
++			return NULL;
++		}
++	}
++
+ 	state = drm_output_state_duplicate(output->state_cur,
+ 					   pending_state,
+ 					   DRM_OUTPUT_STATE_PRESERVE_PLANES);
+@@ -1711,6 +1754,10 @@ drm_assign_planes(struct weston_output *output_base)
+ 	assert(state);
+ 	assert(state->planes_enabled == !output_base->disable_planes);
+ 
++	/* Try to keep the previous state for the next repaint: the
++	 * proposal below started from scratch, so remember the result
++	 * and let the next repaint reuse it when nothing changed.
++	 */
+ 	output->force_rebuild_state = false;
+ 
+ 	drm_debug(b, "\t[repaint] Using %s composition\n",

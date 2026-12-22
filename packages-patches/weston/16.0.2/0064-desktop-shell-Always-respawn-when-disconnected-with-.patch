@@ -1,0 +1,172 @@
+From 61cc86ef61c536bd5359376acec11fc76a7391f0 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Sun, 13 Aug 2023 11:25:25 +0800
+Subject: [PATCH] desktop-shell: Always respawn when disconnected, with a
+ backoff
+
+Remove the give-up cap. A shell that crashes right after startup is
+respawned in a tight loop, so delay the respawn with an exponential
+backoff instead: the shell is always restarted, 100ms after the second
+death, doubling to 2s. The delay timer is removed when it fires, so a
+crashing shell cannot leak one event source per respawn; a delay
+expiring during shutdown does not respawn either, and releases its
+timer.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ desktop-shell/shell.c | 84 ++++++++++++++++++++++++++++++++++++++-----
+ desktop-shell/shell.h |  3 ++
+ 2 files changed, 78 insertions(+), 9 deletions(-)
+
+diff --git a/desktop-shell/shell.c b/desktop-shell/shell.c
+index a42092d9f..22ab32ae9 100644
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -4065,6 +4065,8 @@ check_desktop_shell_crash_too_early(struct desktop_shell *shell)
+ 	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+ 		return false;
+ 
++	/* HACK: The shell might be crashed too early when hotplugging */
++#if 0
+ 	/*
+ 	 * If the shell helper client dies before the session has been
+ 	 * up for roughly 30 seconds, better just make Weston shut down,
+@@ -4080,6 +4082,7 @@ check_desktop_shell_crash_too_early(struct desktop_shell *shell)
+ 
+ 		return true;
+ 	}
++#endif
+ 
+ 	return false;
+ }
+@@ -4091,18 +4094,13 @@ respawn_desktop_shell_process(struct desktop_shell *shell)
+ {
+ 	struct timespec time;
+ 
+-	/* if desktop-shell dies more than 5 times in 30 seconds, give up */
++	/* Count the deaths in a 30 seconds window. */
+ 	weston_compositor_get_time(&time);
+ 	if (timespec_sub_to_msec(&time, &shell->child.deathstamp) > 30000) {
+ 		shell->child.deathstamp = time;
+ 		shell->child.deathcount = 0;
+ 	}
+-
+ 	shell->child.deathcount++;
+-	if (shell->child.deathcount > 5) {
+-		weston_log("%s disconnected, giving up.\n", shell->client);
+-		return;
+-	}
+ 
+ 	weston_log("%s disconnected, respawning...\n", shell->client);
+ 	launch_desktop_shell_process(shell);
+@@ -4135,10 +4133,8 @@ desktop_shell_client_destroy(struct wl_listener *listener, void *data)
+ }
+ 
+ static void
+-launch_desktop_shell_process(void *data)
++start_desktop_shell_process(struct desktop_shell *shell)
+ {
+-	struct desktop_shell *shell = data;
+-
+ 	shell->child.client = wet_client_start(shell->compositor,
+ 					       shell->client);
+ 
+@@ -4153,6 +4149,73 @@ launch_desktop_shell_process(void *data)
+ 				       &shell->child.client_destroy_listener);
+ }
+ 
++static int
++respawn_delay_handler(void *data)
++{
++	struct desktop_shell *shell = data;
++
++	/* The compositor is going away: do not respawn into a dying
++	 * session, and release the timer on the way out. */
++	if (shell->compositor->shutting_down) {
++		wl_event_source_remove(shell->respawn_timer);
++		shell->respawn_timer = NULL;
++		return 0;
++	}
++
++	/* The backoff has elapsed: start the shell now, with the full
++	 * setup. This must not go through
++	 * launch_desktop_shell_process() again, or the still-high
++	 * death count would delay it forever. */
++	wl_event_source_remove(shell->respawn_timer);
++	shell->respawn_timer = NULL;
++	start_desktop_shell_process(shell);
++	return 0;
++}
++
++static void
++launch_desktop_shell_process(void *data)
++{
++	struct desktop_shell *shell = data;
++
++	/* A shell that crashes right after startup would be respawned
++	 * in a tight loop. Delay the respawn with an exponential
++	 * backoff instead: the shell is always restarted, but not in a
++	 * fork storm. */
++	if (shell->child.deathcount > 1) {
++		unsigned int shift = shell->child.deathcount - 2;
++		int delay;
++
++		/* The death count has no upper bound; a shift of 32 or
++		 * more would be undefined. */
++		if (shift > 5)
++			shift = 5;
++		delay = 100 << shift;
++
++		if (delay > 2000)
++			delay = 2000;
++
++		weston_log("%s respawn delayed by %dms\n",
++			   shell->client, delay);
++
++		shell->respawn_timer =
++			wl_event_loop_add_timer(
++				wl_display_get_event_loop(shell->compositor->wl_display),
++				respawn_delay_handler, shell);
++		if (shell->respawn_timer) {
++			wl_event_source_timer_update(shell->respawn_timer,
++						      delay);
++			return;
++		}
++
++		/* Without a timer there is no way to delay: start now
++		 * rather than never. */
++		weston_log("shell: cannot schedule the respawn delay, "
++			   "restarting now\n");
++	}
++
++	start_desktop_shell_process(shell);
++}
++
+ static void
+ unbind_desktop_shell(struct wl_resource *resource)
+ {
+@@ -4780,6 +4843,9 @@ shell_destroy(struct wl_listener *listener, void *data)
+ 	if (shell->fade.startup_timer)
+ 		wl_event_source_remove(shell->fade.startup_timer);
+ 
++	if (shell->respawn_timer)
++		wl_event_source_remove(shell->respawn_timer);
++
+ 	wl_list_for_each_safe(shell_output, tmp, &shell->output_list, link)
+ 		shell_output_destroy(shell_output);
+ 
+diff --git a/desktop-shell/shell.h b/desktop-shell/shell.h
+index 4784be7d1..88fec75e8 100644
+--- a/desktop-shell/shell.h
++++ b/desktop-shell/shell.h
+@@ -307,6 +307,9 @@ struct desktop_shell {
+ 		struct wl_event_source *startup_timer;
+ 	} fade;
+ 
++	/* Delayed respawn of the desktop shell process */
++	struct wl_event_source *respawn_timer;
++
+ 	bool allow_zap;
+ 	bool disallow_output_changed_move;
+ 	uint32_t binding_modifier;

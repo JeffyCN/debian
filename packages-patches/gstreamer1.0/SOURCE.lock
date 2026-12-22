@@ -1,9 +1,9 @@
 # Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
 ORIGIN_TYPE=debian-dsc
-SOURCE_URL=https://snapshot.debian.org/file/b2a3a991ca3048c1b91988c9c4d2d98639a63ffe
-DSC_SHA256=0a89ce3c6ee47c9b0a3db79d61d6b5c31bcb82cc03ebbe6d326025508db3ba87
-UPSTREAM_VER=1.26.10-1
+SOURCE_URL=https://deb.debian.org/debian/pool/main/g/gstreamer1.0/gstreamer1.0_1.28.10-1.dsc
+DSC_SHA256=6807c504e431b8470153201723e6dbc845954563a2989318c53e2f0210693e58
+UPSTREAM_VER=1.28.10-1
 PATCH_DIR=gstreamer1/gstreamer1
-SIBLING_SHA1=6cc1906cb8e93bd5e51d7b5fc50255d4fffb4a35=gstreamer1.0_1.26.10.orig.tar.xz
-SIBLING_SHA1=17d93631f4cd45711e232050b4f3dbcecbba4a76=gstreamer1.0_1.26.10.orig.tar.xz.asc
-SIBLING_SHA1=280f920ff78b783f5c6fcdfe3261232b865474b3=gstreamer1.0_1.26.10-1.debian.tar.xz
+SIBLING_SHA1=61146ebd03616b5af211d2607489166bcfab3b1f=gstreamer1.0_1.28.10.orig.tar.xz
+SIBLING_SHA1=14b485144f1367892d5793828c5bf4d22c9d605a=gstreamer1.0_1.28.10.orig.tar.xz.asc
+SIBLING_SHA1=28bfc03f3f0701c6f6cf474b5c8d938e566299cb=gstreamer1.0_1.28.10-1.debian.tar.xz

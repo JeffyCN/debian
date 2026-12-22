@@ -1,0 +1,135 @@
+From 3e4e165753c0525b3e3a68113226554d151ba6bb Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Thu, 8 Dec 2022 10:26:26 +0800
+Subject: [PATCH] HACK: meson: Allow disabling PAM in VNC backend
+
+Allow building the VNC backend without libpam and gate running without
+PAM authentication behind the explicit vnc-allow-no-pam meson option
+(default false).
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ frontend/main.c             |  4 ++++
+ libweston/backend-vnc/vnc.c | 15 +++++++++++++++
+ libweston/meson.build       | 11 ++++++++---
+ meson_options.txt           |  8 +++++++-
+ 4 files changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/frontend/main.c b/frontend/main.c
+index c2cf6d621..87d827257 100644
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -4843,6 +4843,10 @@ load_vnc_backend(struct weston_compositor *c,
+ 					 config.server_cert);
+ 	weston_config_section_get_string(section, "tls-key",
+ 					 &config.server_key, config.server_key);
++#if !defined(HAVE_PAM) && defined(ENABLE_VNC_NO_PAM)
++	if (!config.server_cert && !config.server_key)
++		config.disable_tls = true;
++#endif
+ 
+ 	wb = wet_compositor_load_backend(c, WESTON_BACKEND_VNC, &config.base,
+ 					 simple_heads_changed,
+diff --git a/libweston/backend-vnc/vnc.c b/libweston/backend-vnc/vnc.c
+index 6d3f67483..5786c96a8 100644
+--- a/libweston/backend-vnc/vnc.c
++++ b/libweston/backend-vnc/vnc.c
+@@ -510,6 +510,7 @@ vnc_pointer_event(struct nvnc_client *client, uint16_t x, uint16_t y,
+ 	notify_pointer_frame(peer->seat);
+ }
+ 
++#ifdef HAVE_PAM
+ static void
+ vnc_handle_auth(struct nvnc_auth_creds *creds, void *userdata)
+ {
+@@ -528,6 +529,7 @@ vnc_handle_auth(struct nvnc_auth_creds *creds, void *userdata)
+ 	else
+ 		nvnc_auth_creds_reject(creds, "Invalid password");
+ }
++#endif
+ 
+ static void
+ vnc_client_cleanup(void *userdata)
+@@ -1354,6 +1356,7 @@ vnc_backend_create(struct weston_compositor *compositor,
+ 			goto err_nvnc;
+ 		}
+ 
++#ifdef HAVE_PAM
+ 		ret = nvnc_enable_auth(
+ 			backend->server,
+ 			NVNC_AUTH_REQUIRE_AUTH | NVNC_AUTH_REQUIRE_ENCRYPTION,
+@@ -1362,15 +1365,27 @@ vnc_backend_create(struct weston_compositor *compositor,
+ 			weston_log("Failed to enable TLS support\n");
+ 			goto err_nvnc;
+ 		}
++#else
++		weston_log("VNC TLS authentication requires PAM\n");
++		goto err_nvnc;
++#endif
+ 
+ 		weston_log("TLS support activated\n");
+ 	} else {
++#ifdef HAVE_PAM
+ 		ret = nvnc_enable_auth(backend->server, NVNC_AUTH_REQUIRE_AUTH,
+ 				       vnc_handle_auth, NULL);
+ 		if (ret) {
+ 			weston_log("Failed to enable authentication\n");
+ 			goto err_nvnc;
+ 		}
++#elif defined(ENABLE_VNC_NO_PAM)
++		weston_log(
++			"warning: VNC enabled without PAM auth (vnc-allow-no-pam)!\n");
++#else
++		weston_log("VNC requires PAM authentication (or -Dvnc-allow-no-pam=true)\n");
++		goto err_nvnc;
++#endif
+ 
+ 		weston_log(
+ 			"warning: VNC enabled without Transport Layer "
+diff --git a/libweston/meson.build b/libweston/meson.build
+index 07bfe407b..c0a1a187a 100644
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -112,10 +112,15 @@ if get_option('backend-vnc')
+ 		dep_pam = cc.find_library('pam', required: false)
+ 	endif
+ 	if not dep_pam.found()
+-		error('VNC backend requires libpam which was not found. Or, you can use \'-Dbackend-vnc=false\'.')
++		warning('VNC backend suggests libpam which was not found. Or, you can use \'-Dbackend-vnc=false\'.')
++	else
++		config_h.set('HAVE_PAM', '1')
++		deps_libweston += dep_pam
+ 	endif
+-	config_h.set('HAVE_PAM', '1')
+-	deps_libweston += dep_pam
++endif
++
++if get_option('vnc-allow-no-pam')
++	config_h.set('ENABLE_VNC_NO_PAM', '1')
+ endif
+ 
+ if get_option('perfetto')
+diff --git a/meson_options.txt b/meson_options.txt
+index 858baeed6..113e1971d 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -29,7 +29,7 @@ option(
+ option(
+ 	'backend-vnc',
+ 	type: 'boolean',
+-	value: true,
++	value: false,
+ 	description: 'Weston backend: VNC remote screensharing'
+ )
+ option(
+@@ -223,3 +223,9 @@ option(
+ 	value: false,
+ 	description: 'DEPRECATED: Allow non-atomic modeset paths which will be removed soon'
+ )
++option(
++	'vnc-allow-no-pam',
++	type: 'boolean',
++	value: false,
++	description: 'Allow VNC backend to run without PAM authentication when libpam is absent.'
++)

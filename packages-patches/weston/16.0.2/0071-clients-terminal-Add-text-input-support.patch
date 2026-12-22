@@ -1,0 +1,303 @@
+From 1031990c3892402d943788ba0bf95b55b4175ea7 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 20 Nov 2026 16:00:00 +0800
+Subject: [PATCH] clients/terminal: Add text-input support
+
+Let weston-terminal speak zwp_text_input_v1 so the virtual
+keyboard activates on it. Commits from the input method are
+written to the pty via terminal_data(); keysyms map to terminal
+sequences (BackSpace, arrows, Return). The composition itself
+stays visible on the keyboard's candidate strip.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ clients/meson.build |   6 +-
+ clients/terminal.c  | 209 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 214 insertions(+), 1 deletion(-)
+
+diff --git a/clients/meson.build b/clients/meson.build
+index c9f5bcab6..2c1a9f589 100644
+--- a/clients/meson.build
++++ b/clients/meson.build
+@@ -343,7 +343,11 @@ tools_list = [
+ 	},
+ 	{
+ 		'name': 'terminal',
+-		'sources': [ 'terminal.c' ],
++		'sources': [
++			'terminal.c',
++			text_input_unstable_v1_client_protocol_h,
++			text_input_unstable_v1_protocol_c,
++		],
+ 		'deps': [ dep_toytoolkit ],
+ 	},
+ 	{
+diff --git a/clients/terminal.c b/clients/terminal.c
+index beeea4bc1..f671d1b06 100644
+--- a/clients/terminal.c
++++ b/clients/terminal.c
+@@ -49,6 +49,7 @@
+ #include "shared/helpers.h"
+ #include "shared/xalloc.h"
+ #include "window.h"
++#include "text-input-unstable-v1-client-protocol.h"
+ 
+ static bool option_fullscreen;
+ static bool option_maximize;
+@@ -436,6 +437,8 @@ struct terminal {
+ 	struct window *window;
+ 	struct widget *widget;
+ 	struct display *display;
++	struct zwp_text_input_v1 *text_input;
++	struct wl_seat *seat;
+ 	char *title;
+ 	union utf8_char *data;
+ 	struct task io_task;
+@@ -2602,12 +2605,190 @@ key_handler(struct window *window, struct input *input, uint32_t time,
+ 	}
+ }
+ 
++/* Virtual keyboard (text-input) support. Commits from the input
++ * method are written to the pty like typed characters; special
++ * keys arrive as keysyms and are mapped to terminal sequences. */
++
++static void
++terminal_commit_string(void *data,
++		       struct zwp_text_input_v1 *text_input,
++		       uint32_t serial, const char *text)
++{
++	struct terminal *terminal = data;
++
++	if (text && *text)
++		terminal_data(terminal, text, strlen(text));
++}
++
++static void
++terminal_preedit_string(void *data,
++			struct zwp_text_input_v1 *text_input,
++			uint32_t serial, const char *text,
++			const char *commit)
++{
++	/* The candidate strip on the keyboard already mirrors the
++	 * composition; the terminal draws no preedit of its own. */
++}
++
++static void
++terminal_delete_surrounding_text(void *data,
++				 struct zwp_text_input_v1 *text_input,
++				 int32_t index, uint32_t length)
++{
++	/* No surrounding text here; deletion comes as BackSpace. */
++}
++
++static void
++terminal_keysym(void *data,
++		struct zwp_text_input_v1 *text_input,
++		uint32_t serial, uint32_t time, uint32_t key,
++		uint32_t state, uint32_t modifiers)
++{
++	struct terminal *terminal = data;
++	char ch[8];
++	int len;
++
++	if (state != WL_KEYBOARD_KEY_STATE_PRESSED)
++		return;
++
++	switch (key) {
++	case XKB_KEY_BackSpace:
++		terminal_data(terminal, "\x7f", 1);
++		return;
++	case XKB_KEY_Return:
++		terminal_data(terminal, "\r", 1);
++		return;
++	case XKB_KEY_Tab:
++		terminal_data(terminal, "\t", 1);
++		return;
++	case XKB_KEY_Left:
++		terminal_data(terminal, "\x1b[D", 3);
++		return;
++	case XKB_KEY_Right:
++		terminal_data(terminal, "\x1b[C", 3);
++		return;
++	case XKB_KEY_Up:
++		terminal_data(terminal, "\x1b[A", 3);
++		return;
++	case XKB_KEY_Down:
++		terminal_data(terminal, "\x1b[B", 3);
++		return;
++	default:
++		break;
++	}
++
++	len = xkb_keysym_to_utf8(key, ch, sizeof(ch));
++	if (len > 1)
++		terminal_data(terminal, ch, len - 1);
++}
++
++static void
++terminal_text_input_enter(void *data,
++			  struct zwp_text_input_v1 *text_input,
++			  struct wl_surface *surface)
++{
++	/* Focus entered; nothing to do in terminal. */
++}
++
++static void
++terminal_text_input_leave(void *data,
++			  struct zwp_text_input_v1 *text_input)
++{
++	/* Focus left; nothing to do in terminal. */
++}
++
++static void
++terminal_text_input_modifiers_map(void *data,
++				  struct zwp_text_input_v1 *text_input,
++				  struct wl_array *map)
++{
++	/* Modifier map updated; terminal handles keysyms directly. */
++}
++
++static void
++terminal_text_input_input_panel_state(void *data,
++				      struct zwp_text_input_v1 *text_input,
++				      uint32_t state)
++{
++	/* Input panel state changed; not needed in terminal. */
++}
++
++static void
++terminal_text_input_preedit_styling(void *data,
++				    struct zwp_text_input_v1 *text_input,
++				    uint32_t serial,
++				    uint32_t style, uint32_t index)
++{
++	/* Preedit styling not used; candidate strip on keyboard shows composition. */
++}
++
++static void
++terminal_text_input_preedit_cursor(void *data,
++				   struct zwp_text_input_v1 *text_input,
++				   int32_t index)
++{
++	/* Preedit cursor position not used in terminal. */
++}
++
++static void
++terminal_text_input_cursor_position(void *data,
++				    struct zwp_text_input_v1 *text_input,
++				    int32_t index, int32_t anchor)
++{
++	/* Cursor position not used in terminal. */
++}
++
++static void
++terminal_text_input_language(void *data,
++			     struct zwp_text_input_v1 *text_input,
++			     uint32_t serial, const char *language)
++{
++	/* Input language changed; not needed in terminal. */
++}
++
++static void
++terminal_text_input_text_direction(void *data,
++				   struct zwp_text_input_v1 *text_input,
++				   uint32_t serial, uint32_t direction)
++{
++	/* Text direction not used in terminal. */
++}
++
++static const struct zwp_text_input_v1_listener
++terminal_text_input_listener = {
++	terminal_text_input_enter,
++	terminal_text_input_leave,
++	terminal_text_input_modifiers_map,
++	terminal_text_input_input_panel_state,
++	terminal_preedit_string,
++	terminal_text_input_preedit_styling,
++	terminal_text_input_preedit_cursor,
++	terminal_commit_string,
++	terminal_text_input_cursor_position,
++	terminal_delete_surrounding_text,
++	terminal_keysym,
++	terminal_text_input_language,
++	terminal_text_input_text_direction
++};
++
+ static void
+ keyboard_focus_handler(struct window *window,
+ 		       struct input *device, void *data)
+ {
+ 	struct terminal *terminal = data;
+ 
++	if (device && terminal->text_input) {
++		terminal->seat = input_get_seat(device);
++		zwp_text_input_v1_show_input_panel(terminal->text_input);
++		zwp_text_input_v1_activate(terminal->text_input,
++					   terminal->seat,
++					   window_get_wl_surface(window));
++	} else if (terminal->text_input && terminal->seat) {
++		zwp_text_input_v1_deactivate(terminal->text_input,
++					     terminal->seat);
++		zwp_text_input_v1_reset(terminal->text_input);
++	}
++
+ 	window_schedule_redraw(terminal->window);
+ }
+ 
+@@ -2933,6 +3114,19 @@ touch_motion_handler(struct widget *widget, struct input *input,
+ #define howmany(x, y) (((x) + ((y) - 1)) / (y))
+ #endif
+ 
++static struct zwp_text_input_manager_v1 *text_input_manager;
++
++static void
++registry_global_handler(struct display *display, uint32_t name,
++			const char *interface, uint32_t version, void *data)
++{
++	if (!strcmp(interface, "zwp_text_input_manager_v1"))
++		text_input_manager =
++			display_bind(display, name,
++				     &zwp_text_input_manager_v1_interface,
++				     1);
++}
++
+ static struct terminal *
+ terminal_create(struct display *display)
+ {
+@@ -2948,6 +3142,15 @@ terminal_create(struct display *display)
+ 	terminal->margin_bottom = -1;
+ 	terminal->window = window_create(display);
+ 	terminal->widget = window_frame_create(terminal->window, terminal);
++	if (text_input_manager) {
++		terminal->text_input =
++			zwp_text_input_manager_v1_create_text_input(
++				text_input_manager);
++		if (terminal->text_input)
++			zwp_text_input_v1_add_listener(
++				terminal->text_input,
++				&terminal_text_input_listener, terminal);
++	}
+ 	terminal->title = xstrdup("Wayland Terminal");
+ 	window_set_title(terminal->window, terminal->title);
+ 	window_set_appid(terminal->window,
+@@ -3023,6 +3226,11 @@ terminal_create(struct display *display)
+ static void
+ terminal_destroy(struct terminal *terminal)
+ {
++	if (terminal->text_input) {
++		zwp_text_input_v1_destroy(terminal->text_input);
++		terminal->text_input = NULL;
++	}
++
+ 	display_unwatch_fd(terminal->display, terminal->master);
+ 	close(terminal->master);
+ 
+@@ -3194,6 +3402,7 @@ int main(int argc, char *argv[])
+ 	}
+ 
+ 	wl_list_init(&terminal_list);
++	display_set_global_handler(d, registry_global_handler);
+ 	terminal = terminal_create(d);
+ 	if (terminal_run(terminal, option_shell))
+ 		exit(EXIT_FAILURE);

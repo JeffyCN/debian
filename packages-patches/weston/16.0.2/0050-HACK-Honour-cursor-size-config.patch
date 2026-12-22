@@ -1,0 +1,266 @@
+From 41a7a2d4699567062d469e7566dcc4a6bfe05c15 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 23 Sep 2022 17:24:12 +0800
+Subject: [PATCH] HACK: Honour cursor-size config
+
+Add support for cursor-size configuration, scale cursor surface and hotspot.
+
+Clamp out-of-range sizes before creating the backend.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ frontend/main.c                       | 15 +++++++
+ include/libweston/libweston.h         |  5 +++
+ libweston/backend-drm/drm.c           |  8 ++++
+ libweston/backend-drm/state-propose.c | 64 ++++++++++++++++++++-------
+ libweston/input.c                     | 39 ++++++++++++++++
+ 5 files changed, 115 insertions(+), 16 deletions(-)
+
+diff --git a/frontend/main.c b/frontend/main.c
+index ae723d7ee..c2cf6d621 100644
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -5037,6 +5037,10 @@ load_wayland_backend(struct weston_compositor *c,
+ 					 &config.cursor_theme, NULL);
+ 	weston_config_section_get_int(section, "cursor-size",
+ 				      &config.cursor_size, 32);
++	/* A size below one is not usable by the cursor theme, and an
++	 * oversized one is not usable either. */
++	if (config.cursor_size < 1 || config.cursor_size > 4096)
++		config.cursor_size = 32;
+ 
+ 	config.base.struct_size = sizeof(struct weston_wayland_backend_config);
+ 	config.base.struct_version = WESTON_WAYLAND_BACKEND_CONFIG_VERSION;
+@@ -5801,6 +5805,17 @@ wet_main(int argc, char *argv[], const struct weston_testsuite_data *test_data)
+ 	section = weston_config_get_section(config, "shell", NULL, NULL);
+ 	weston_config_section_get_bool(section, "hide-cursor",
+ 				       &wet.compositor->hide_cursor, false);
++	weston_config_section_get_int(section, "cursor-size",
++				      &wet.compositor->cursor_size, 0);
++	/* A negative size would scale the cursor sprite by a negative
++	 * factor, and an oversized one overflows the sprite
++	 * geometry. */
++	if (wet.compositor->cursor_size < 0 ||
++	    wet.compositor->cursor_size > 4096) {
++		weston_log("ignoring invalid cursor-size %d\n",
++			   wet.compositor->cursor_size);
++		wet.compositor->cursor_size = 0;
++	}
+ 
+ 	if (argc > 1 && strcmp(argv[1], "--") == 0) {
+ 		/* remove the '--' entry and move up the rest */
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index ab7f0709c..4ed5e74b8 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -851,6 +851,9 @@ struct weston_pointer {
+ 	struct wl_listener output_destroy_listener;
+ 
+ 	struct wl_list timestamps_list;
++
++	/* Scale factor for the pointer cursor. */
++	float scale;
+ };
+ 
+ /** libinput style calibration matrix
+@@ -1705,6 +1708,8 @@ struct weston_compositor {
+ 	bool lazy_output_ready;
+ 
+ 	bool hide_cursor;
++
++	int cursor_size;
+ };
+ 
+ struct weston_solid_buffer_values {
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index fd88a65df..caa93834b 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -4972,6 +4972,14 @@ drm_backend_create(struct weston_compositor *compositor,
+ 	if (!device->cursors_are_broken)
+ 		compositor->capabilities |= WESTON_CAP_CURSOR_PLANE;
+ 
++	/* Note: no cursor-size handling here. The configuration is
++	 * read after the backend is created, so a size clamped here
++	 * would never be seen. The cursor plane proposal is what
++	 * guards the hardware: it accepts sources only within the
++	 * DRM_CAP_CURSOR_* limits, pads smaller ones up to the cursor
++	 * plane size, and with atomic modesetting it allows scaling
++	 * only within the hardware limits; anything else is rejected
++	 * and the cursor falls back to the renderer. */
+ 	b->udev_monitor = udev_monitor_new_from_netlink(b->udev, "udev");
+ 	if (b->udev_monitor == NULL) {
+ 		weston_log("failed to initialize udev monitor\n");
+diff --git a/libweston/backend-drm/state-propose.c b/libweston/backend-drm/state-propose.c
+index 4fdaae7e3..8cd20237e 100644
+--- a/libweston/backend-drm/state-propose.c
++++ b/libweston/backend-drm/state-propose.c
+@@ -320,6 +320,7 @@ drm_output_prepare_cursor_paint_node(struct drm_output_state *output_state,
+ 	struct drm_output *output = output_state->output;
+ 	struct drm_device *device = output->device;
+ 	struct drm_backend *b = device->backend;
++	struct weston_compositor *compositor = b->compositor;
+ 	struct drm_plane_handle *handle = output->cursor_handle;
+ 	struct drm_plane *plane;
+ 	struct drm_plane_state *plane_state;
+@@ -349,17 +350,54 @@ drm_output_prepare_cursor_paint_node(struct drm_output_state *output_state,
+ 	plane_state->handle = handle;
+ 	drm_plane_state_coords_for_paint_node(plane_state, pnode, zpos);
+ 
++	/* Apply cursor size scaling */
++	if (compositor->cursor_size) {
++		float scale =
++			(float)compositor->cursor_size / pnode->surface->width;
++		plane_state->dest_w *= scale;
++		plane_state->dest_h *= scale;
++	}
++
++	/* Rockchip hw constraint: cursor min size 4x4 */
++	if ((plane_state->src_w >> 16) < 4 ||
++	    (plane_state->src_h >> 16) < 4) {
++		drm_debug(b, "\t\t\t\t[%s] not assigning paint node %s to %s plane "
++			  "(cursor too small)\n",
++			  p_name, pnode->internal_name, p_name);
++		goto err;
++	}
++
++	/* Reject source rectangles exceeding the cursor framebuffer */
++	if (plane_state->src_w > (unsigned) device->cursor_width << 16 ||
++	    plane_state->src_h > (unsigned) device->cursor_height << 16)
++		goto err_crop_scale;
++
+ 	if (plane_state->src_x != 0 || plane_state->src_y != 0 ||
+-	    plane_state->src_w > (unsigned) device->cursor_width << 16 ||
+-	    plane_state->src_h > (unsigned) device->cursor_height << 16 ||
+ 	    plane_state->src_w != plane_state->dest_w << 16 ||
+ 	    plane_state->src_h != plane_state->dest_h << 16) {
+-		drm_debug(b, "\t\t\t\t[%s] not assigning paint node %s to %s plane "
+-			     "(positioning requires cropping or scaling)\n",
+-			     p_name, pnode->internal_name, p_name);
+-		goto err;
++		/* Rockchip hw constraint: max 8x scaling */
++		if (!plane->can_scale ||
++		    plane_state->dest_w > 8 * (plane_state->src_w >> 16) ||
++		    plane_state->dest_w * 8 < (plane_state->src_w >> 16) ||
++		    plane_state->dest_h > 8 * (plane_state->src_h >> 16) ||
++		    plane_state->dest_h * 8 < (plane_state->src_h >> 16))
++			goto err_crop_scale;
++
++		goto out;
+ 	}
+ 
++	/* The cursor API is somewhat special: in cursor_bo_update(), we upload
++	 * a buffer which is always cursor_width x cursor_height, even if the
++	 * surface we want to promote is actually smaller than this. Manually
++	 * mangle the plane state to deal with this. */
++	plane_state->src_w = device->cursor_width << 16;
++	plane_state->src_h = device->cursor_height << 16;
++	plane_state->src_w -= plane_state->src_x;
++	plane_state->src_h -= plane_state->src_y;
++	plane_state->dest_w = plane_state->src_w >> 16;
++	plane_state->dest_h = plane_state->src_h >> 16;
++
++out:
+ 	plane_state->paint_node = pnode;
+ 	/* We always test with cursor fb 0. There are two potential fbs, and
+ 	 * they are identically allocated for cursor use specifically, so if
+@@ -379,20 +417,14 @@ drm_output_prepare_cursor_paint_node(struct drm_output_state *output_state,
+ 		goto err;
+ 	}
+ 
+-	/* The cursor API is somewhat special: in cursor_bo_update(), we upload
+-	 * a buffer which is always cursor_width x cursor_height, even if the
+-	 * surface we want to promote is actually smaller than this. Manually
+-	 * mangle the plane state to deal with this. */
+-	plane_state->src_w = device->cursor_width << 16;
+-	plane_state->src_h = device->cursor_height << 16;
+-	plane_state->dest_w = device->cursor_width;
+-	plane_state->dest_h = device->cursor_height;
+-
+ 	drm_debug(b, "\t\t\t\t[%s] provisionally assigned paint node %s to cursor\n",
+ 		  p_name, pnode->internal_name);
+ 
+ 	return plane_state;
+-
++err_crop_scale:
++	drm_debug(b, "\t\t\t\t[%s] not assigning paint node %s to %s plane "
++		  "(positioning requires cropping or scaling)\n",
++		  p_name, pnode->internal_name, p_name);
+ err:
+ 	drm_plane_state_put_back(plane_state);
+ 	return NULL;
+diff --git a/libweston/input.c b/libweston/input.c
+index 0420526f5..773d67e0a 100644
+--- a/libweston/input.c
++++ b/libweston/input.c
+@@ -586,6 +586,9 @@ weston_pointer_move_to_preclamped(struct weston_pointer *pointer,
+ 		struct weston_coord_surface hotspot_inv;
+ 
+ 		hotspot_inv = weston_coord_surface_invert(pointer->hotspot);
++		/* Scale hotspot with cursor factor */
++		hotspot_inv.c.x *= pointer->scale;
++		hotspot_inv.c.y *= pointer->scale;
+ 		weston_view_set_position_with_offset(pointer->sprite,
+ 						     pos, hotspot_inv);
+ 	}
+@@ -3626,6 +3629,35 @@ notify_tablet_tool_frame(struct weston_tablet_tool *tool,
+ }
+ 
+ 
++/* Scale cursor surface and matrix per config size */
++static void
++pointer_cursor_scale(struct weston_pointer *pointer,
++		     struct weston_surface *surface)
++{
++	struct weston_compositor *compositor = surface->compositor;
++	int32_t base_w = surface->width_from_buffer;
++	int32_t base_h = surface->height_from_buffer;
++	float scale;
++
++	/* Skip scaling if invalid size */
++	if (!compositor->cursor_size || base_w <= 0 || base_h <= 0)
++		return;
++
++	scale = (float)compositor->cursor_size / base_w;
++	pointer->scale = scale;
++	surface->width = MAX(1, (int32_t)lroundf(base_w * scale));
++	surface->height = MAX(1, (int32_t)lroundf(base_h * scale));
++
++	/* Rebuild buffer matrix cleanly from base dimensions so same-size
++	 * animated cursor commits never drift or accumulate scale error. */
++	weston_matrix_init(&surface->surface_to_buffer_matrix);
++	weston_matrix_scale(&surface->surface_to_buffer_matrix,
++			    (float)base_w / surface->width,
++			    (float)base_h / surface->height, 1);
++	weston_matrix_invert(&surface->buffer_to_surface_matrix,
++			     &surface->surface_to_buffer_matrix);
++}
++
+ static void
+ pointer_cursor_surface_committed(struct weston_surface *es,
+ 				 struct weston_coord_surface new_origin)
+@@ -3638,9 +3670,14 @@ pointer_cursor_surface_committed(struct weston_surface *es,
+ 
+ 	assert(es == pointer->sprite->surface);
+ 
++	pointer_cursor_scale(pointer, es);
++
+ 	pointer->hotspot = weston_coord_surface_sub(pointer->hotspot,
+ 						    new_origin);
+ 	hotspot_inv = weston_coord_surface_invert(pointer->hotspot);
++	/* Scale inverted hotspot for correct position */
++	hotspot_inv.c.x *= pointer->scale;
++	hotspot_inv.c.y *= pointer->scale;
+ 	weston_view_set_position_with_offset(pointer->sprite,
+ 					     pointer->pos, hotspot_inv);
+ 
+@@ -4326,6 +4363,8 @@ weston_seat_init_pointer(struct weston_seat *seat)
+ 
+ 	seat_send_updated_caps(seat);
+ 
++	pointer->scale = 1.0;
++
+ 	return 0;
+ }
+ 

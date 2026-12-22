@@ -1,0 +1,144 @@
+From 1e0e85b1c53be5ee54b728dc9f76af9d624a4cb1 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 31 May 2024 14:53:16 +0800
+Subject: [PATCH] HACK: vnc: Support dynamically enabling and disabling via
+ SIGUSR1
+
+Add signal handler to toggle VNC output on/off for debugging purposes.
+This allows runtime control of VNC display without restarting compositor.
+
+Tested on RK3588 EVB with:
+weston -B drm,vnc
+pkill -x weston -USR1
+pkill -x weston -USR1
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/backend-vnc/vnc.c | 57 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 54 insertions(+), 3 deletions(-)
+
+diff --git a/libweston/backend-vnc/vnc.c b/libweston/backend-vnc/vnc.c
+index 5786c96a8..7c9ce71b5 100644
+--- a/libweston/backend-vnc/vnc.c
++++ b/libweston/backend-vnc/vnc.c
+@@ -30,6 +30,7 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <signal.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -76,6 +77,9 @@ struct vnc_backend {
+ 	struct nvnc *server;
+ 	int vnc_monitor_refresh_rate;
+ 
++	struct wl_event_source *toggle_signal;
++	struct weston_head *head;
++
+ 	const struct pixel_format_info **formats;
+ 	unsigned int formats_count;
+ };
+@@ -444,6 +448,9 @@ vnc_pointer_event(struct nvnc_client *client, uint16_t x, uint16_t y,
+ 	enum nvnc_button_mask changed_button_mask;
+ 	struct weston_pointer_button_event button_event;
+ 
++	if (!output)
++		return;
++
+ 	weston_compositor_get_time(&time);
+ 
+ 	if (x < output->base.width && y < output->base.height) {
+@@ -1002,7 +1009,11 @@ vnc_destroy(struct weston_backend *base)
+ 
+ 	wl_list_remove(&backend->base.link);
+ 
+-	wl_event_source_remove(backend->aml_event);
++	if (backend->toggle_signal)
++		wl_event_source_remove(backend->toggle_signal);
++
++	if (backend->aml_event)
++		wl_event_source_remove(backend->aml_event);
+ 
+ 	aml_unref(backend->aml);
+ 
+@@ -1029,6 +1040,7 @@ vnc_head_create(struct vnc_backend *backend, const char *name)
+ 	weston_head_set_physical_size(&head->base, 0, 0);
+ 
+ 	head->base.backend = &backend->base;
++	backend->head = &head->base;
+ 
+ 	weston_head_set_connection_status(&head->base, true);
+ 	weston_compositor_add_head(backend->compositor, &head->base);
+@@ -1205,7 +1217,11 @@ static const struct weston_vnc_output_api api = {
+ static int
+ vnc_aml_dispatch(int fd, uint32_t mask, void *data)
+ {
+-	struct aml *aml = data;
++	struct vnc_backend *backend = data;
++	struct aml *aml = backend->aml;
++
++	if (!backend->output || !backend->output->display)
++		return 0;
+ 
+ 	aml_poll(aml, 0);
+ 	aml_dispatch(aml);
+@@ -1213,6 +1229,37 @@ vnc_aml_dispatch(int fd, uint32_t mask, void *data)
+ 	return 0;
+ }
+ 
++static int on_toggle_signal(int signal_number, void *data)
++{
++	struct vnc_backend *backend = data;
++
++	if (backend->head) {
++		struct vnc_peer *peer, *next;
++
++		weston_log("Disabling VNC...\n");
++
++		if (backend->output) {
++			wl_list_for_each_safe(peer, next,
++					      &backend->output->peers, link)
++				nvnc_client_close(peer->client);
++		}
++
++		if (backend->aml_event)
++			wl_event_source_fd_update(backend->aml_event, 0);
++
++		vnc_head_destroy(backend->head);
++		backend->head = NULL;
++	} else {
++		weston_log("Enabling VNC...\n");
++		vnc_head_create(backend, "vnc");
++		if (backend->aml_event)
++			wl_event_source_fd_update(backend->aml_event,
++						  WL_EVENT_READABLE);
++	}
++
++	return 0;
++}
++
+ static struct vnc_backend *
+ vnc_backend_create(struct weston_compositor *compositor,
+ 		   struct weston_vnc_backend_config *config)
+@@ -1308,7 +1355,7 @@ vnc_backend_create(struct weston_compositor *compositor,
+ 
+ 	backend->aml_event = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE,
+ 						  vnc_aml_dispatch,
+-						  backend->aml);
++						  backend);
+ 
+ 	backend->server = nvnc_new();
+ 	if (!backend->server)
+@@ -1399,6 +1446,10 @@ vnc_backend_create(struct weston_compositor *compositor,
+ 		goto err_nvnc;
+ 	}
+ 
++	backend->toggle_signal = wl_event_loop_add_signal(loop, SIGUSR1,
++							  on_toggle_signal,
++							  backend);
++
+ 	return backend;
+ 
+ err_nvnc:

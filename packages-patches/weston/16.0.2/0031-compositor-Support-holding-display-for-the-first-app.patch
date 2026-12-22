@@ -1,0 +1,267 @@
+From acbc50ace2269ff57a2ae2abb9fb9b8f874677de Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 3 Jul 2020 10:20:40 +0800
+Subject: [PATCH] compositor: Support holding display for the first app
+
+Add a warm-up option to hold display until the first desktop app appears.
+This avoids showing a blank screen during startup.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ frontend/main.c               |   8 +++
+ include/libweston/libweston.h |   9 +++
+ libweston/compositor.c        | 129 ++++++++++++++++++++++++++++++++--
+ 3 files changed, 142 insertions(+), 4 deletions(-)
+
+diff --git a/frontend/main.c b/frontend/main.c
+index 175d28293..2cb75b603 100644
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -757,6 +757,7 @@ usage(int error_code)
+ 		"  -f, --flight-rec-scopes=SCOPE\n\t\t\tSpecify log scopes to "
+ 			"subscribe to.\n\t\t\tCan specify multiple scopes, "
+ 			"each followed by comma\n"
++		"  -w, --warm-up\t\tHold display for the first app\n"
+ 		"  -h, --help\t\tThis help message\n\n");
+ 
+ #if defined(BUILD_DRM_COMPOSITOR)
+@@ -5429,6 +5430,8 @@ wet_main(int argc, char *argv[], const struct weston_testsuite_data *test_data)
+ 	bool wait_for_debugger = false;
+ 	struct wl_protocol_logger *protologger = NULL;
+ 
++	bool warm_up = false;
++
+ 	const struct weston_option core_options[] = {
+ 		{ WESTON_OPTION_STRING, "backend", 'B', &backends },
+ 		{ WESTON_OPTION_STRING, "backends", 0, &backends },
+@@ -5451,6 +5454,7 @@ wet_main(int argc, char *argv[], const struct weston_testsuite_data *test_data)
+ 		{ WESTON_OPTION_STRING, "debug-scopes", 'd', &debug_scopes },
+ 		{ WESTON_OPTION_STRING, "logger-scopes", 'l', &log_scopes },
+ 		{ WESTON_OPTION_STRING, "flight-rec-scopes", 'f', &flight_rec_scopes },
++		{ WESTON_OPTION_BOOLEAN, "warm-up", 'w', &warm_up },
+ 	};
+ 
+ 	wl_list_init(&wet.layoutput_list);
+@@ -5691,9 +5695,13 @@ wet_main(int argc, char *argv[], const struct weston_testsuite_data *test_data)
+ 	if (idle_time < 0)
+ 		idle_time = 300; /* default idle timeout, in seconds */
+ 
++	if (!warm_up)
++		weston_config_section_get_bool(section, "warm-up", &warm_up, false);
++
+ 	wet.compositor->idle_time = idle_time;
+ 	wet.compositor->default_pointer_grab = NULL;
+ 	wet.compositor->exit = handle_exit;
++	wet.compositor->lazy_output_ready = warm_up;
+ 
+ 	weston_compositor_log_capabilities(wet.compositor);
+ 
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index 9eb14cbac..149d3221c 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -636,6 +636,12 @@ struct weston_output {
+ 
+ 	/* Needs full buffer clear */
+ 	bool full_clear_needed;
++
++	/* Output is ready but waiting for first desktop surface */
++	bool lazy_ready;
++
++	/** when the warm-up freeze started, for the optional timeout */
++	struct timespec lazy_ready_start;
+ };
+ 
+ enum weston_pointer_motion_mask {
+@@ -1693,6 +1699,9 @@ struct weston_compositor {
+ 	/* Primary output dimensions for mirrors */
+ 	int32_t mirror_width;
+ 	int32_t mirror_height;
++
++	/* Delay output display until first desktop surface (warm-up) */
++	bool lazy_output_ready;
+ };
+ 
+ struct weston_solid_buffer_values {
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 000381ea3..bb7698c5a 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -58,6 +58,7 @@
+ #include "timeline.h"
+ #include "weston-trace.h"
+ 
++#include <libweston/desktop.h>
+ #include <libweston/shell-utils.h>
+ #include <libweston/libweston.h>
+ #include <libweston/weston-log.h>
+@@ -4564,12 +4565,61 @@ resize_freeze_max_msec(void)
+ 	return max_msec;
+ }
+ 
++static long
++warmup_timeout_msec(void)
++{
++	/* Parsed once: the environment of the compositor process
++	 * cannot change while it runs. */
++	static long timeout = -2;
++	const char *env;
++
++	if (timeout != -2)
++		return timeout;
++
++	timeout = -1;
++	env = getenv("WESTON_WARMUP_TIMEOUT_MS");
++	if (env && env[0]) {
++		char *end = NULL;
++
++		errno = 0;
++		timeout = strtol(env, &end, 10);
++
++		/* An invalid value also means no timeout. */
++		if (errno == ERANGE || end == env ||
++		    *end != '\0' || timeout < 0) {
++			weston_log("ignoring invalid "
++				   "WESTON_WARMUP_TIMEOUT_MS "
++				   "value '%s'\n", env);
++			timeout = -1;
++		}
++	}
++
++	return timeout;
++}
++
++static bool
++weston_compositor_has_desktop_surface(struct weston_compositor *compositor)
++{
++	struct weston_view *view;
++
++	/* Session-wide: the warm-up waits for the first desktop
++	 * surface of the session, not of one output. */
++	wl_list_for_each(view, &compositor->view_list, link) {
++		if (weston_surface_is_mapped(view->surface) &&
++		    weston_surface_is_desktop_surface(view->surface))
++			return true;
++	}
++
++	return false;
++}
++
+ static bool
+ weston_output_should_freeze(struct weston_output *output)
+ {
+ 	struct weston_paint_node *pnode;
+ 	struct timespec now;
+ 	struct timespec cap_now;
++	bool has_desktop_surface;
+ 	bool resizing = false;
+ 
+ 	weston_compositor_read_presentation_clock(output->compositor, &now);
+@@ -4630,6 +4680,46 @@ weston_output_should_freeze(struct weston_output *output)
+ 		return true;
+ 	}
+ 
++	has_desktop_surface = false;
++	/* Freeze output until first desktop app appears */
++	if (output->lazy_ready) {
++		long timeout = warmup_timeout_msec();
++
++		has_desktop_surface =
++			weston_compositor_has_desktop_surface(output->compositor);
++		if (!has_desktop_surface) {
++			/* Optional safety net: give up waiting for the
++			 * first desktop surface after the configured
++			 * time, so a session whose first app never
++			 * appears does not hold the display forever.
++			 * Not set means wait forever, which keeps the
++			 * original behaviour. */
++			if (timeout >= 0) {
++				struct timespec mono;
++
++				clock_gettime(CLOCK_MONOTONIC, &mono);
++				if (timespec_sub_to_msec(&mono,
++						&output->lazy_ready_start) >
++						timeout) {
++					weston_log("warm-up timed out after "
++						   "%ldms\n", timeout);
++					output->lazy_ready = false;
++					output->compositor->lazy_output_ready = false;
++					goto check_freeze_until;
++				}
++			}
++
++			return true;
++		}
++
++		/* Unlock output once desktop app is ready */
++		weston_log("output '%s' warm-up finished\n",
++			   output->name);
++		output->lazy_ready = false;
++		output->compositor->lazy_output_ready = false;
++	}
++
++check_freeze_until:
+ 	if (timespec_sub_to_msec(&output->freeze_until, &now) > 0)
+ 		return true;
+ 
+@@ -4725,10 +4815,15 @@ output_repaint_timer_handler(int fd, uint32_t mask, void *data)
+ 			 * the backend, the other outputs of the backend can
+ 			 * still present their frames. */
+ 			if (weston_output_should_freeze(output)) {
+-				/* During a freeze it is enough to rebuild
+-				 * when the scene has changed: a view
+-				 * joining this output mid-freeze marks
+-				 * either list flag. */
++				/* The warm-up freeze waits for a surface
++				 * that can only appear in rebuilt lists,
++				 * and the lists are otherwise only
++				 * rebuilt during a repaint. Rebuild both
++				 * here while the warm-up lasts; during
++				 * any other freeze it is enough to
++				 * rebuild when the scene has changed:
++				 * a view joining this output mid-freeze
++				 * marks either list flag. */
+ 				if (compositor->view_list_needs_rebuild ||
+ 				    output->paint_node_list_needs_rebuild) {
+ 					struct weston_paint_node *pnode;
+@@ -9663,6 +9758,16 @@ weston_output_force_power(struct weston_output *output,
+ WL_EXPORT void
+ weston_output_power_on(struct weston_output *output)
+ {
++	/* Restart the warm-up budget: the monotonic clock keeps
++	 * running while the output is off, so without this the timeout
++	 * would have expired during the off period. Only a real
++	 * transition restarts it, so a repeated power-on cannot push
++	 * the timeout away forever. */
++	if (output->lazy_ready &&
++	    output->power_state == WESTON_OUTPUT_POWER_FORCED_OFF)
++		clock_gettime(CLOCK_MONOTONIC,
++			      &output->lazy_ready_start);
++
+ 	weston_output_force_power(output, WESTON_OUTPUT_POWER_NORMAL);
+ }
+ 
+@@ -11966,6 +12071,22 @@ WL_EXPORT void
+ weston_output_set_ready(struct weston_output *output)
+ {
+ 	if (!output->ready) {
++		output->lazy_ready = output->compositor->lazy_output_ready;
++		if (output->lazy_ready) {
++			/* Waiting makes no sense when the wait is
++			 * already over. */
++			if (weston_compositor_has_desktop_surface(
++				    output->compositor)) {
++				output->lazy_ready = false;
++			} else {
++				clock_gettime(CLOCK_MONOTONIC,
++					      &output->lazy_ready_start);
++				weston_log("output '%s' frozen until the "
++					   "first desktop surface appears\n",
++					   output->name);
++			}
++		}
++
+ 		output->ready = true;
+ 		weston_output_schedule_repaint(output);
+ 	}

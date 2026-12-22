@@ -1,0 +1,83 @@
+From 50383ef1f9c71b50643e8b8b4a672e66973fd2b4 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 12 May 2020 15:35:40 +0800
+Subject: [PATCH] input: Fix focus loss when reattaching keyboard
+
+Launch weston-terminal, start typing, then detach and reattach the
+keyboard. Focus is lost.
+
+Save focus with notify_keyboard_focus_out() when releasing the last
+keyboard, and restore it when attaching a new one.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/input.c         | 20 +++++++++++++-------
+ libweston/libinput-seat.c |  4 ++++
+ 2 files changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/libweston/input.c b/libweston/input.c
+index 3be879bb2..f330cf941 100644
+--- a/libweston/input.c
++++ b/libweston/input.c
+@@ -2886,18 +2886,21 @@ notify_keyboard_focus_out(struct weston_seat *seat)
+ 		update_modifier_state(seat, serial, *k,
+ 				      WL_KEYBOARD_KEY_STATE_RELEASED);
+ 	}
++	keyboard->keys.size = 0;
+ 
+ 	seat->modifier_state = 0;
+ 
+ 	weston_keyboard_set_focus(keyboard, NULL);
+ 	weston_keyboard_cancel_grab(keyboard);
+-	if (pointer)
++	if (pointer && seat->keyboard_device_count > 1)
+ 		weston_pointer_cancel_grab(pointer);
+ 
+ 	if (focus) {
++		if (seat->saved_kbd_focus)
++			wl_list_remove(&seat->saved_kbd_focus_listener.link);
++
+ 		seat->use_saved_kbd_focus = true;
+ 		seat->saved_kbd_focus = focus;
+-		assert(seat->saved_kbd_focus_listener.notify == NULL);
+ 		seat->saved_kbd_focus_listener.notify =
+ 			destroy_device_saved_kbd_focus;
+ 		wl_signal_add(&focus->destroy_signal,
+@@ -4236,13 +4239,16 @@ weston_keyboard_reset_state(struct weston_keyboard *keyboard)
+ WL_EXPORT void
+ weston_seat_release_keyboard(struct weston_seat *seat)
+ {
+-	seat->keyboard_device_count--;
+-	assert(seat->keyboard_device_count >= 0);
+-	if (seat->keyboard_device_count == 0) {
+-		weston_keyboard_set_focus(seat->keyboard_state, NULL);
+-		weston_keyboard_cancel_grab(seat->keyboard_state);
++	assert(seat->keyboard_device_count > 0);
++
++	if (seat->keyboard_device_count == 1) {
++		notify_keyboard_focus_out(seat);
++		seat->keyboard_device_count = 0;
++
+ 		weston_keyboard_reset_state(seat->keyboard_state);
+ 		seat_send_updated_caps(seat);
++	} else {
++		seat->keyboard_device_count--;
+ 	}
+ }
+ 
+diff --git a/libweston/libinput-seat.c b/libweston/libinput-seat.c
+index c9b5ed2ed..5038aa95f 100644
+--- a/libweston/libinput-seat.c
++++ b/libweston/libinput-seat.c
+@@ -143,6 +143,10 @@ device_added(struct udev_input *input, struct libinput_device *libinput_device)
+ 		/* Sync device leds with the actual state */
+ 		if (seat->led_update && seat->keyboard_state)
+ 			seat->led_update(seat, seat->keyboard_state->xkb_state.leds);
++
++		if (device->seat_caps & EVDEV_SEAT_KEYBOARD &&
++		    seat->keyboard_device_count == 1)
++			evdev_notify_keyboard_focus(seat, &udev_seat->devices_list);
+ 	}
+ 
+ 	if (device->touch_device)

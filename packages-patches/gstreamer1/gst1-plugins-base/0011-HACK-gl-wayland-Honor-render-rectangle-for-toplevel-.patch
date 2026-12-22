@@ -1,0 +1,39 @@
+From a1ddc01faf1142e562af95433e03eb2c3afd15d4 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 22:31:46 +0800
+Subject: [PATCH] HACK: gl: wayland: Honor render-rectangle for toplevel window
+
+Position toplevel Wayland GL windows via Rockchip Weston's zero-sized
+xdg_surface_set_window_geometry() extension.
+
+Restrict the hack to toplevel windows (non-subsurface) with a non-zero
+offset so normal (0,0) resize calls do not violate xdg-shell on standard
+compositors.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ gst-libs/gst/gl/wayland/gstglwindow_wayland_egl.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/gst-libs/gst/gl/wayland/gstglwindow_wayland_egl.c b/gst-libs/gst/gl/wayland/gstglwindow_wayland_egl.c
+index d5f498b..a2a48a1 100644
+--- a/gst-libs/gst/gl/wayland/gstglwindow_wayland_egl.c
++++ b/gst-libs/gst/gl/wayland/gstglwindow_wayland_egl.c
+@@ -761,6 +761,16 @@ _set_render_rectangle (gpointer data)
+ 
+   window_resize (render->window_egl, render->rect.w, render->rect.h);
+ 
++  /* HACK: Position toplevel xdg_surface via Rockchip Weston's zero-sized
++   * geometry extension (weston 0011-HACK-xdg-shell). Restrict to toplevel
++   * windows with non-zero offset so standard compositors do not receive an
++   * invalid 0x0 geometry during normal (0,0) sizing. */
++  if (!render->window_egl->window.subsurface &&
++      render->window_egl->window.xdg_surface &&
++      (render->rect.x != 0 || render->rect.y != 0))
++    xdg_surface_set_window_geometry (render->window_egl->window.xdg_surface,
++        render->rect.x, render->rect.y, 0, 0);
++
+   render->window_egl->window.render_rect = render->rect;
+ }
+ 

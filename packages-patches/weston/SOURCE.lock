@@ -1,9 +1,9 @@
 # Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
 ORIGIN_TYPE=debian-dsc
-SOURCE_URL=https://snapshot.debian.org/file/b76bd6394970244661ee588c3ba5b15a5d03428b
-DSC_SHA256=19f755847b0d87c20dc789d31e5782824c239477847296bb7d32cd2421a57db7
-UPSTREAM_VER=14.0.2-5
-PATCH_DIR=weston/14.0.2
-SIBLING_SHA1=f744163d71d046fa898bc4aa0df25a57c3ff470b=weston_14.0.2.orig.tar.xz
-SIBLING_SHA1=ec17ce2ba7dea069eae582898cc99bc757d9c029=weston_14.0.2.orig.tar.xz.asc
-SIBLING_SHA1=ad18a0792657327375df4827d9e1e3a592f52cf8=weston_14.0.2-5.debian.tar.xz
+SOURCE_URL=https://deb.debian.org/debian/pool/main/w/weston/weston_16.0.2-1.dsc
+DSC_SHA256=b8d83ccd6ba23cfce7c4da8ba6aea93be2e48ffeb13c0a02012f2dccab9b21bb
+UPSTREAM_VER=16.0.2-1
+PATCH_DIR=weston/16.0.2
+SIBLING_SHA1=397ad45164078fa1a5c5981b39c254267fc0d0a8=weston_16.0.2.orig.tar.xz
+SIBLING_SHA1=23785b5a086673c0a6c71f9418f30c261924c906=weston_16.0.2.orig.tar.xz.asc
+SIBLING_SHA1=546e6ff88a165d6d51c3f4141ce99ddac22856e5=weston_16.0.2-1.debian.tar.xz

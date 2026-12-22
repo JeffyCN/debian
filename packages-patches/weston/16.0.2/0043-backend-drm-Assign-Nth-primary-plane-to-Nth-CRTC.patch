@@ -1,0 +1,141 @@
+From f8ac38bbc9fca60fca4379d0b82526007944213d Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 2 Apr 2021 11:23:36 +0800
+Subject: [PATCH] backend-drm: Assign Nth primary plane to Nth CRTC
+
+Some hardware, such as Rockchip RK3588, allows planes to bind with
+other CRTCs, but we want to restrict primary planes to their
+corresponding CRTCs.
+
+A primary plane that supports more than one CRTC is also a candidate
+for the other CRTC it can bind to. Only the scanout and cursor planes
+are excluded from the ordinary plane list, so such a foreign primary
+plane would be listed as an overlay candidate, while state-propose
+requires every candidate to be an overlay. Skip the planes that are
+neither the scanout plane, the cursor plane, nor an overlay.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/backend-drm/drm-internal.h |  2 ++
+ libweston/backend-drm/drm.c          | 53 +++++++++++++++++++++++++---
+ 2 files changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/libweston/backend-drm/drm-internal.h b/libweston/backend-drm/drm-internal.h
+index 6b455f70a..0f9ac9b65 100644
+--- a/libweston/backend-drm/drm-internal.h
++++ b/libweston/backend-drm/drm-internal.h
+@@ -620,6 +620,8 @@ struct drm_crtc {
+ 	uint32_t crtc_id; /* object ID to pass to DRM functions */
+ 	int pipe; /* index of CRTC in resource array / bitmasks */
+ 
++	uint32_t primary_plane_id; /* ID of the corresponding primary plane */
++
+ 	/* Holds the properties for the CRTC */
+ 	struct drm_property_info props_crtc[WDRM_CRTC__COUNT];
+ 
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index 58e7223d4..5cba2938d 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -373,6 +373,11 @@ drm_plane_is_available(struct drm_plane *plane, struct drm_output *output)
+ 	if (plane->state_cur->handle && plane->state_cur->handle->output != output)
+ 		return false;
+ 
++	/* This plane is not the primary plane for this CRTC. */
++	if (plane->type == WDRM_PLANE_TYPE_PRIMARY &&
++	    plane->plane_id != output->crtc->primary_plane_id)
++		return false;
++
+ 	/* Check whether the plane can be used with this CRTC; possible_crtcs
+ 	 * is a bitmask of CRTC indices (pipe), rather than CRTC object ID. */
+ 	return !!(plane->possible_crtcs & (1 << output->crtc->pipe));
+@@ -1684,13 +1689,15 @@ drm_plane_create_handle(struct drm_plane *plane, struct drm_output *output)
+  * @param device DRM device
+  */
+ static void
+-create_planes(struct drm_device *device)
++create_planes(struct drm_device *device, drmModeRes *resources)
+ {
+ 	drmModePlaneRes *kplane_res;
+ 	drmModePlane *kplane;
+ 	struct drm_plane *drm_plane;
++	struct drm_crtc *drm_crtc;
+ 	uint32_t i;
+ 	uint32_t next_plane_idx = 0;
++	uint32_t num_primary = 0, crtc_pipe;
+ 
+ 	kplane_res = drmModeGetPlaneResources(device->kms_device->fd);
+ 
+@@ -1707,6 +1714,37 @@ create_planes(struct drm_device *device)
+ 
+ 		drm_plane = drm_plane_create(device, kplane);
+ 		drmModeFreePlane(kplane);
++		if (!drm_plane)
++			continue;
++
++		/**
++		 * Assume that the Nth primary plane is meant for the Nth CRTC.
++		 * See:
++		 * https://lore.kernel.org/dri-devel/20200807090706.GA2352366@phenom.ffwll.local/
++		 */
++		if (drm_plane->type == WDRM_PLANE_TYPE_PRIMARY) {
++			num_primary++;
++			crtc_pipe = num_primary - 1;
++
++			/* More primary planes than CRTCs: there is no CRTC
++			 * to bind this plane to. */
++			if (resources->count_crtcs <= 0 ||
++			    crtc_pipe >= (uint32_t)resources->count_crtcs) {
++				weston_log("more primary planes than CRTCs, "
++					   "leaving one unbound\n");
++				continue;
++			}
++
++			drm_crtc = drm_crtc_find(device,
++						 resources->crtcs[crtc_pipe]);
++			if (!drm_crtc ||
++			    !(drm_plane->possible_crtcs & (1u << drm_crtc->pipe))) {
++				weston_log("no compatible CRTC for primary plane, "
++					   "leaving it unbound\n");
++				continue;
++			}
++			drm_crtc->primary_plane_id = drm_plane->plane_id;
++		}
+ 	}
+ 
+ 	wl_list_for_each (drm_plane, &device->plane_list, link)
+@@ -2726,6 +2764,13 @@ drm_output_init_planes(struct drm_output *output)
+ 		if (!(plane->possible_crtcs & (1 << output->crtc->pipe)))
+ 			continue;
+ 
++		/* Other CRTC primary planes can also support this CRTC. They
++		 * are not overlay candidates, and the type assertion in
++		 * state-propose runs before availability checks. */
++		if (plane != scanout_plane && plane != cursor_plane &&
++		    plane->type != WDRM_PLANE_TYPE_OVERLAY)
++			continue;
++
+ 		handle = drm_plane_create_handle(plane, output);
+ 
+ 		if (plane == scanout_plane) {
+@@ -4655,9 +4700,6 @@ drm_device_create(struct drm_backend *backend,
+ 		wl_event_loop_add_fd(loop, device->kms_device->fd,
+ 				     WL_EVENT_READABLE, on_drm_input, device);
+ 
+-	wl_list_init(&device->plane_list);
+-	create_planes(device);
+-
+ 	wl_list_init(&device->drm_colorop_3x1d_lut_blob_list);
+ 	wl_list_init(&device->drm_colorop_clut_blob_list);
+ 	wl_list_init(&device->drm_colorop_matrix_blob_list);
+@@ -4674,6 +4716,9 @@ drm_device_create(struct drm_backend *backend,
+ 		goto err_res;
+ 	}
+ 
++	wl_list_init(&device->plane_list);
++	create_planes(device, res);
++
+ 	/* 'compute' faked zpos values in case HW doesn't expose any */
+ 	drm_backend_create_faked_zpos(device);
+ 

@@ -1,0 +1,138 @@
+From 23310fe2c9e30740e5c3a86eedbbc557ec3fe3bf Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Thu, 8 Aug 2024 08:51:02 +0800
+Subject: [PATCH] shell: Support transparent and disabled backgrounds
+
+Remove forced opaque alpha from background color and support disabling
+the background via WESTON_NO_BACKGROUND=1.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ clients/desktop-shell.c   | 14 ++++++++++----
+ desktop-shell/shell.c     |  3 ++-
+ kiosk-shell/kiosk-shell.c |  8 ++++----
+ libweston/compositor.c    |  9 ---------
+ 4 files changed, 16 insertions(+), 18 deletions(-)
+
+diff --git a/clients/desktop-shell.c b/clients/desktop-shell.c
+index fc8c56f67..492c5515f 100644
+--- a/clients/desktop-shell.c
++++ b/clients/desktop-shell.c
+@@ -139,6 +139,8 @@ struct output {
+ 	struct background *background;
+ 
+ 	struct desktop *desktop;
++
++	bool inited;
+ };
+ 
+ struct panel_launcher {
+@@ -1256,10 +1258,6 @@ background_create(struct desktop *desktop, struct output *output)
+ 	weston_config_section_get_color(s, "background-color",
+ 					&background->color, 0x00000000);
+ 
+-	/* Backgrounds must be fully opaque. */
+-	if (background->color != 0)
+-		background->color |= 0xFF000000;
+-
+ 	weston_config_section_get_string(s, "background-type",
+ 					 &type, "tile");
+ 	if (type == NULL) {
+@@ -1432,6 +1430,11 @@ output_init(struct output *output, struct desktop *desktop)
+ {
+ 	struct wl_surface *surface;
+ 
++	if (output->inited)
++		return;
++
++	output->inited = true;
++
+ 	if (desktop->want_panel) {
+ 		output->panel = panel_create(desktop, output);
+ 		surface = window_get_wl_surface(output->panel->window);
+@@ -1439,6 +1442,9 @@ output_init(struct output *output, struct desktop *desktop)
+ 					       output->output, surface);
+ 	}
+ 
++	if (getenv("WESTON_NO_BACKGROUND"))
++		return;
++
+ 	output->background = background_create(desktop, output);
+ 	surface = window_get_wl_surface(output->background->window);
+ 	weston_desktop_shell_set_background(desktop->shell,
+diff --git a/desktop-shell/shell.c b/desktop-shell/shell.c
+index f6c1af37a..12b4729eb 100644
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -2649,7 +2649,6 @@ background_committed(struct weston_surface *es,
+ 				 sh_output->output->pos);
+ 	weston_view_move_to_layer(sh_output->background_view,
+ 				  &shell->background_layer.view_list);
+-	weston_output_set_ready(sh_output->output);
+ 
+ 	/* The shell surface has taken the new size: the resize is
+ 	 * over, so the freeze protection starts fresh, exactly like
+@@ -4542,6 +4541,8 @@ create_shell_output(struct desktop_shell *shell,
+ 	if (!shell->disallow_output_changed_move && wl_list_length(&shell->output_list) == 1)
+ 		shell_for_each_layer(shell,
+ 				     shell_output_changed_move_layer, NULL);
++
++	weston_output_set_ready(output);
+ }
+ 
+ static void
+diff --git a/kiosk-shell/kiosk-shell.c b/kiosk-shell/kiosk-shell.c
+index b320c5a8c..865a6a158 100644
+--- a/kiosk-shell/kiosk-shell.c
++++ b/kiosk-shell/kiosk-shell.c
+@@ -701,25 +701,25 @@ kiosk_shell_output_recreate_background(struct kiosk_shell_output *shoutput)
+ 	struct weston_compositor *ec = shell->compositor;
+ 	struct weston_output *output = shoutput->output;
+ 	struct weston_config_section *shell_section = NULL;
+-	uint32_t bg_color = 0x0;
++	uint32_t bg_color = 0xff000000;
+ 	struct weston_curtain_params curtain_params = {};
+ 
+ 	if (shoutput->curtain)
+ 		weston_shell_utils_curtain_destroy(shoutput->curtain);
+ 
+-	if (!output)
++	if (!output || getenv("WESTON_NO_BACKGROUND"))
+ 		return;
+ 
+ 	if (shell->config)
+ 		shell_section = weston_config_get_section(shell->config, "shell", NULL, NULL);
+ 	if (shell_section)
+ 		weston_config_section_get_color(shell_section, "background-color",
+-						&bg_color, 0x00000000);
++						&bg_color, 0xff000000);
+ 
+ 	curtain_params.r = ((bg_color >> 16) & 0xff) / 255.0;
+ 	curtain_params.g = ((bg_color >> 8) & 0xff) / 255.0;
+ 	curtain_params.b = ((bg_color >> 0) & 0xff) / 255.0;
+-	curtain_params.a = 1.0;
++	curtain_params.a = ((bg_color >> 24) & 0xff) / 255.0;
+ 
+ 	curtain_params.pos = output->pos;
+ 	curtain_params.width = output->width;
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index fa4aff699..23a5759c6 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -4120,15 +4120,6 @@ weston_output_repaint(struct weston_output *output)
+ 	if (output->paint_node_list_needs_rebuild)
+ 		weston_output_build_z_order_list(ec, output);
+ 
+-	/* If the scene graph is empty, we could end up passing a buffer
+-	 * we've never drawn into to a hardware plane later. If that hardware
+-	 * plane uses compression, the results can be very messy.
+-	 *
+-	 * Ensure we have scene graph contents here.
+-	 */
+-	assert(!wl_list_empty(&output->paint_node_z_order_list) &&
+-	       "empty scene graph at repaint");
+-
+ 	wl_list_for_each(pnode, &output->paint_node_z_order_list,
+ 			 z_order_link) {
+ 		assert(pnode->view->output_mask & (1u << pnode->output->id));

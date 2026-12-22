@@ -1,0 +1,60 @@
+From aae29ac92ae510a0bec2a4031b7b6ccfa699567c Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 28 Sep 2022 10:44:07 +0800
+Subject: [PATCH] HACK: compositor: Stop bootanim when first desktop surface
+ appears
+
+Add a hack to stop the bootanim process when the first desktop surface
+is detected, allowing the boot animation to exit when applications start.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/compositor.c | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index bb7698c5a..e0064a18e 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -4723,6 +4723,40 @@ check_freeze_until:
+ 	if (timespec_sub_to_msec(&output->freeze_until, &now) > 0)
+ 		return true;
+ 
++	/* Stop Rockchip bootanim once the first desktop application maps
++	 * without blocking the compositor or invoking /bin/sh. */
++	{
++		static const char bootanim_path[] = "/usr/bin/bootanim";
++		static bool bootanim_checked = false;
++
++		if (!bootanim_checked) {
++			if (!has_desktop_surface)
++				has_desktop_surface =
++					weston_compositor_has_desktop_surface(
++						output->compositor);
++			if (has_desktop_surface) {
++				bootanim_checked = true;
++				if (!access(bootanim_path, X_OK)) {
++					pid_t pid = fork();
++					if (pid == 0) {
++						char *const argv[] = {
++							(char *)bootanim_path,
++							(char *)"stop",
++							NULL
++						};
++						int maxfd = sysconf(_SC_OPEN_MAX);
++						if (maxfd < 3 || maxfd > 1024)
++							maxfd = 1024;
++						for (int fd = 3; fd < maxfd; fd++)
++							close(fd);
++						execv(bootanim_path, argv);
++						_exit(127);
++					}
++				}
++			}
++		}
++	}
++
+ 	{
+ 		static bool freeze_env_inited = false;
+ 		static const char *freeze_file = NULL;

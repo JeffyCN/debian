@@ -1,0 +1,77 @@
+From 976a84167bf6a871bd35d0584e47f4991ef82ba3 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:32:27 +0800
+Subject: [PATCH] kmssink: Fix cropping for video with non-square aspect
+
+Restore the real video dimensions for source cropping while preserving
+the calculated display aspect ratio in src.w and src.h.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ sys/kms/gstkmssink.c | 31 +++++++++++++++----------------
+ 1 file changed, 15 insertions(+), 16 deletions(-)
+
+diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
+index 9fa9a62..76c562b 100644
+--- a/sys/kms/gstkmssink.c
++++ b/sys/kms/gstkmssink.c
+@@ -2141,20 +2141,23 @@ gst_kms_sink_show_frame (GstVideoSink * vsink, GstBuffer * buf)
+   if (buf) {
+     buffer = gst_kms_sink_get_input_buffer (self, buf);
+     vinfo = &self->vinfo;
+-    video_width = src.w = GST_VIDEO_SINK_WIDTH (self);
+-    video_height = src.h = GST_VIDEO_SINK_HEIGHT (self);
++    src.w = GST_VIDEO_SINK_WIDTH (self);
++    src.h = GST_VIDEO_SINK_HEIGHT (self);
+   } else if (self->last_buffer) {
+     buffer = gst_buffer_ref (self->last_buffer);
+     vinfo = &self->last_vinfo;
+-    video_width = src.w = self->last_width;
+-    video_height = src.h = self->last_height;
++    src.w = self->last_width;
++    src.h = self->last_height;
+   }
+ 
+-  /* Make sure buf is not used accidentally */
+-  buf = NULL;
+-
+   if (!buffer)
+     return GST_FLOW_ERROR;
++
++  video_width = GST_VIDEO_INFO_WIDTH (vinfo);
++  video_height = GST_VIDEO_INFO_HEIGHT (vinfo);
++
++  /* Make sure buf is not used accidentally */
++  buf = NULL;
+   fb_id = gst_kms_memory_get_fb_id (gst_buffer_peek_memory (buffer, 0));
+   if (fb_id == 0)
+     goto buffer_invalid;
+@@ -2170,8 +2173,8 @@ gst_kms_sink_show_frame (GstVideoSink * vsink, GstBuffer * buf)
+   if ((crop = gst_buffer_get_video_crop_meta (buffer))) {
+     GstVideoInfo cropped_vinfo = *vinfo;
+ 
+-    cropped_vinfo.width = crop->width;
+-    cropped_vinfo.height = crop->height;
++    video_width = src.w = cropped_vinfo.width = crop->width;
++    video_height = src.h = cropped_vinfo.height = crop->height;
+ 
+     if (!gst_kms_sink_calculate_display_ratio (self, &cropped_vinfo, &src.w,
+             &src.h))
+@@ -2190,13 +2193,9 @@ retry_set_plane:
+   result.x += self->render_rect.x;
+   result.y += self->render_rect.y;
+ 
+-  if (crop) {
+-    src.w = crop->width;
+-    src.h = crop->height;
+-  } else {
+-    src.w = video_width;
+-    src.h = video_height;
+-  }
++  /* Restore the real source size */
++  src.w = video_width;
++  src.h = video_height;
+ 
+   /* handle out of screen case */
+   if ((result.x + result.w) > self->hdisplay)

@@ -1,0 +1,381 @@
+From 117c357728bc6ea11e91f63f2238029752165d64 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:36:57 +0800
+Subject: [PATCH] waylandsink: Support window layer and alpha properties via
+ app_id
+
+Add layer and alpha properties to control window stacking and opacity
+via xdg_toplevel_set_app_id with C-locale float formatting, and
+register GstWlWindowLayer thread-safely using g_once_init_enter/leave.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ ext/wayland/gstwaylandsink.c       | 81 +++++++++++++++++++++++++-
+ ext/wayland/gstwaylandsink.h       |  2 +
+ gst-libs/gst/wayland/gstwlwindow.c | 91 +++++++++++++++++++++++++++++-
+ gst-libs/gst/wayland/gstwlwindow.h | 22 ++++++--
+ 4 files changed, 188 insertions(+), 8 deletions(-)
+
+diff --git a/ext/wayland/gstwaylandsink.c b/ext/wayland/gstwaylandsink.c
+index 30f98b6..05ab969 100644
+--- a/ext/wayland/gstwaylandsink.c
++++ b/ext/wayland/gstwaylandsink.c
+@@ -66,6 +66,8 @@ enum
+   PROP_ROTATE_METHOD,
+   PROP_DRM_DEVICE,
+   PROP_FORCE_ASPECT_RATIO,
++  PROP_LAYER,
++  PROP_ALPHA,
+   PROP_LAST
+ };
+ 
+@@ -115,6 +117,25 @@ G_DEFINE_TYPE_WITH_CODE (GstWaylandSink, gst_wayland_sink, GST_TYPE_VIDEO_SINK,
+ GST_ELEMENT_REGISTER_DEFINE (waylandsink, "waylandsink", GST_RANK_PRIMARY,
+     GST_TYPE_WAYLAND_SINK);
+ 
++#define GST_TYPE_WL_WINDOW_LAYER (gst_wl_window_layer_get_type ())
++static GType
++gst_wl_window_layer_get_type (void)
++{
++  static gsize layer = 0;
++
++  if (g_once_init_enter (&layer)) {
++    static const GEnumValue layers[] = {
++      {GST_WL_WINDOW_LAYER_TOP, "Top", "top"},
++      {GST_WL_WINDOW_LAYER_NORMAL, "Normal", "normal"},
++      {GST_WL_WINDOW_LAYER_BOTTOM, "Bottom", "bottom"},
++      {0, NULL, NULL}
++    };
++    GType _type = g_enum_register_static ("GstWlWindowLayer", layers);
++    g_once_init_leave (&layer, _type);
++  }
++  return (GType) layer;
++}
++
+ static void
+ gst_wayland_sink_class_init (GstWaylandSinkClass * klass)
+ {
+@@ -211,6 +232,16 @@ gst_wayland_sink_class_init (GstWaylandSinkClass * klass)
+           G_PARAM_READWRITE | GST_PARAM_MUTABLE_PLAYING |
+           G_PARAM_STATIC_STRINGS));
+ 
++  g_object_class_install_property (gobject_class, PROP_LAYER,
++      g_param_spec_enum ("layer", "Window layer",
++          "Wayland window layer",
++          GST_TYPE_WL_WINDOW_LAYER, GST_WL_WINDOW_LAYER_NORMAL,
++          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
++
++  g_object_class_install_property (gobject_class, PROP_ALPHA,
++      g_param_spec_double ("alpha", "Window alpha",
++          "Wayland window alpha", 0.0, 1.0, 1.0,
++          G_PARAM_READWRITE | GST_PARAM_CONTROLLABLE | G_PARAM_STATIC_STRINGS));
+ 
+  /**
+   * waylandsink:render-rectangle:
+@@ -232,6 +263,8 @@ gst_wayland_sink_init (GstWaylandSink * self)
+   g_mutex_init (&self->display_lock);
+   g_mutex_init (&self->render_lock);
+   self->force_aspect_ratio = TRUE;
++  self->layer = GST_WL_WINDOW_LAYER_NORMAL;
++  self->alpha = 1.0;
+ }
+ 
+ /* must be called with the OBJECT_LOCK */
+@@ -308,6 +341,30 @@ gst_wayland_sink_set_force_aspect_ratio (GstWaylandSink * self,
+   }
+ }
+ 
++static void
++gst_wayland_sink_set_layer (GstWaylandSink * self, GstWlWindowLayer layer)
++{
++  if (layer == self->layer)
++    return;
++
++  g_mutex_lock (&self->render_lock);
++  self->layer = layer;
++  gst_wl_window_ensure_layer (self->window, layer);
++  g_mutex_unlock (&self->render_lock);
++}
++
++static void
++gst_wayland_sink_set_alpha (GstWaylandSink * self, gdouble alpha)
++{
++  if (alpha == self->alpha)
++    return;
++
++  g_mutex_lock (&self->render_lock);
++  self->alpha = alpha;
++  gst_wl_window_ensure_alpha (self->window, alpha);
++  g_mutex_unlock (&self->render_lock);
++}
++
+ static void
+ gst_wayland_sink_get_property (GObject * object,
+     guint prop_id, GValue * value, GParamSpec * pspec)
+@@ -345,6 +402,16 @@ gst_wayland_sink_get_property (GObject * object,
+       g_value_set_boolean (value, self->force_aspect_ratio);
+       GST_OBJECT_UNLOCK (self);
+       break;
++    case PROP_LAYER:
++      GST_OBJECT_LOCK (self);
++      g_value_set_enum (value, self->layer);
++      GST_OBJECT_UNLOCK (self);
++      break;
++    case PROP_ALPHA:
++      GST_OBJECT_LOCK (self);
++      g_value_set_double (value, self->alpha);
++      GST_OBJECT_UNLOCK (self);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -392,6 +459,16 @@ gst_wayland_sink_set_property (GObject * object,
+           g_value_get_boolean (value));
+       GST_OBJECT_UNLOCK (self);
+       break;
++    case PROP_LAYER:
++      GST_OBJECT_LOCK (self);
++      gst_wayland_sink_set_layer (self, g_value_get_enum (value));
++      GST_OBJECT_UNLOCK (self);
++      break;
++    case PROP_ALPHA:
++      GST_OBJECT_LOCK (self);
++      gst_wayland_sink_set_alpha (self, g_value_get_double (value));
++      GST_OBJECT_UNLOCK (self);
++      break;
+     default:
+       if (!gst_video_overlay_set_property (object, PROP_LAST, prop_id, value))
+         G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+@@ -1031,13 +1108,14 @@ gst_wayland_sink_show_frame (GstVideoSink * vsink, GstBuffer * buffer)
+       /* if we were not provided a window, create one ourselves */
+       self->window = gst_wl_window_new_toplevel_full (self->display,
+           &self->render_info, self->fullscreen, self->fullscreen_output,
+-          &self->render_lock, &self->render_rectangle);
++          self->layer, &self->render_lock, &self->render_rectangle);
+       g_signal_connect_object (self->window, "closed",
+           G_CALLBACK (on_window_closed), self, 0);
+       gst_wl_window_set_rotate_method (self->window,
+           self->current_rotate_method);
+       gst_wl_window_set_force_aspect_ratio (self->window,
+           self->force_aspect_ratio);
++      gst_wl_window_ensure_alpha (self->window, self->alpha);
+     }
+   }
+ 
+@@ -1313,6 +1391,7 @@ gst_wayland_sink_set_window_handle (GstVideoOverlay * overlay, guintptr handle)
+             self->current_rotate_method);
+         gst_wl_window_set_force_aspect_ratio (self->window,
+             self->force_aspect_ratio);
++        gst_wl_window_ensure_alpha (self->window, self->alpha);
+       }
+     } else {
+       GST_ERROR_OBJECT (self, "Failed to find display handle, "
+diff --git a/ext/wayland/gstwaylandsink.h b/ext/wayland/gstwaylandsink.h
+index dfad1ad..a12c62d 100644
+--- a/ext/wayland/gstwaylandsink.h
++++ b/ext/wayland/gstwaylandsink.h
+@@ -63,6 +63,8 @@ struct _GstWaylandSink
+   gboolean fullscreen;
+   gchar *fullscreen_output;
+   GstCaps *caps;
++  GstWlWindowLayer layer;
++  gdouble alpha;
+ 
+   gchar *display_name;
+ 
+diff --git a/gst-libs/gst/wayland/gstwlwindow.c b/gst-libs/gst/wayland/gstwlwindow.c
+index db7f355..769a158 100644
+--- a/gst-libs/gst/wayland/gstwlwindow.c
++++ b/gst-libs/gst/wayland/gstwlwindow.c
+@@ -24,6 +24,7 @@
+ #include <config.h>
+ #endif
+ 
++#include <stdio.h>
+ #include <stdlib.h>
+ 
+ #include "gstwlwindow.h"
+@@ -99,6 +100,10 @@ typedef struct _GstWlWindowPrivate
+   gboolean clear_window;
+   struct wl_callback *frame_callback;
+   struct wl_callback *commit_callback;
++
++  GstWlWindowLayer layer;
++  gdouble alpha;
++  gboolean has_custom_config;
+ } GstWlWindowPrivate;
+ 
+ static gboolean
+@@ -235,6 +240,9 @@ gst_wl_window_init (GstWlWindow * self)
+   GstWlWindowPrivate *priv = gst_wl_window_get_instance_private (self);
+ 
+   priv->configured = TRUE;
++  priv->layer = GST_WL_WINDOW_LAYER_NORMAL;
++  priv->alpha = 1.0;
++  priv->has_custom_config = FALSE;
+   g_cond_init (&priv->configure_cond);
+   g_mutex_init (&priv->configure_mutex);
+   g_mutex_init (&priv->window_lock);
+@@ -340,6 +348,81 @@ gst_wl_window_new_internal (GstWlDisplay * display, GMutex * render_lock)
+   return self;
+ }
+ 
++static void
++gst_wl_window_apply_config (GstWlWindow * self)
++{
++  GstWlWindowPrivate *priv;
++  const gchar *layer_str;
++  gchar alpha_buf[G_ASCII_DTOSTR_BUF_SIZE];
++  gchar s[128];
++
++  /* TODO: support non-toplevel */
++  if (!self || !gst_wl_window_is_toplevel (self))
++    return;
++
++  priv = gst_wl_window_get_instance_private (self);
++  if (!priv->has_custom_config || !priv->xdg_toplevel)
++    return;
++
++  switch (priv->layer) {
++    case GST_WL_WINDOW_LAYER_TOP:
++      layer_str = "stay-on-top|-stay-on-bottom";
++      break;
++    case GST_WL_WINDOW_LAYER_BOTTOM:
++      layer_str = "-stay-on-top|stay-on-bottom";
++      break;
++    case GST_WL_WINDOW_LAYER_NORMAL:
++    default:
++      layer_str = "-stay-on-top|-stay-on-bottom";
++      break;
++  }
++
++  g_ascii_formatd (alpha_buf, sizeof (alpha_buf), "%.6f", priv->alpha);
++  g_snprintf (s, sizeof (s), "flags=%s;attrs=alpha:%s;", layer_str, alpha_buf);
++
++  /* HACK: set window config through app_id (Weston 16.0.92 app_id-only
++   * desktop surface control) while keeping xdg_toplevel title intact. */
++  xdg_toplevel_set_app_id (priv->xdg_toplevel, s);
++  wl_display_flush (gst_wl_display_get_display (priv->display));
++}
++
++void
++gst_wl_window_ensure_alpha (GstWlWindow * self, gdouble alpha)
++{
++  GstWlWindowPrivate *priv;
++
++  if (!self)
++    return;
++
++  priv = gst_wl_window_get_instance_private (self);
++  priv->alpha = CLAMP (alpha, 0.0, 1.0);
++  if (priv->alpha != 1.0)
++    priv->has_custom_config = TRUE;
++
++  gst_wl_window_apply_config (self);
++}
++
++void
++gst_wl_window_ensure_layer (GstWlWindow * self, GstWlWindowLayer layer)
++{
++  GstWlWindowPrivate *priv;
++
++  if (!self)
++    return;
++
++  if (layer != GST_WL_WINDOW_LAYER_TOP &&
++      layer != GST_WL_WINDOW_LAYER_NORMAL &&
++      layer != GST_WL_WINDOW_LAYER_BOTTOM)
++    return;
++
++  priv = gst_wl_window_get_instance_private (self);
++  priv->layer = layer;
++  if (layer != GST_WL_WINDOW_LAYER_NORMAL)
++    priv->has_custom_config = TRUE;
++
++  gst_wl_window_apply_config (self);
++}
++
+ /**
+  * gst_wl_window_ensure_fullscreen_for_output:
+  * @self: A #GstWlWindow
+@@ -402,7 +485,8 @@ gst_wl_window_ensure_fullscreen (GstWlWindow * self, gboolean fullscreen)
+ GstWlWindow *
+ gst_wl_window_new_toplevel_full (GstWlDisplay * display,
+     const GstVideoInfo * info, gboolean fullscreen, const gchar * output_name,
+-    GMutex * render_lock, GstVideoRectangle * render_rectangle)
++    GstWlWindowLayer layer, GMutex * render_lock,
++    GstVideoRectangle * render_rectangle)
+ {
+   GstWlWindow *self;
+   GstWlWindowPrivate *priv;
+@@ -443,6 +527,7 @@ gst_wl_window_new_toplevel_full (GstWlDisplay * display,
+     }
+ 
+     gst_wl_window_ensure_fullscreen_for_output (self, fullscreen, output_name);
++    gst_wl_window_ensure_layer (self, layer);
+ 
+     /* Finally, commit the xdg_surface state as toplevel */
+     priv->configured = FALSE;
+@@ -514,11 +599,11 @@ error:
+ 
+ GstWlWindow *
+ gst_wl_window_new_toplevel (GstWlDisplay * display, const GstVideoInfo * info,
+-    gboolean fullscreen, GMutex * render_lock,
++    gboolean fullscreen, GstWlWindowLayer layer, GMutex * render_lock,
+     GstVideoRectangle * render_rectangle)
+ {
+   return gst_wl_window_new_toplevel_full (display, info, fullscreen, NULL,
+-      render_lock, render_rectangle);
++      layer, render_lock, render_rectangle);
+ }
+ 
+ GstWlWindow *
+diff --git a/gst-libs/gst/wayland/gstwlwindow.h b/gst-libs/gst/wayland/gstwlwindow.h
+index 13e1c0d..1b80152 100644
+--- a/gst-libs/gst/wayland/gstwlwindow.h
++++ b/gst-libs/gst/wayland/gstwlwindow.h
+@@ -30,11 +30,25 @@ G_BEGIN_DECLS
+ GST_WL_API
+ G_DECLARE_FINAL_TYPE (GstWlWindow, gst_wl_window, GST, WL_WINDOW, GstObject);
+ 
++typedef enum
++{
++  GST_WL_WINDOW_LAYER_TOP = 0,
++  GST_WL_WINDOW_LAYER_NORMAL = 1,
++  GST_WL_WINDOW_LAYER_BOTTOM = 2,
++} GstWlWindowLayer;
++
+ struct _GstWlWindow
+ {
+   GstObject parent_instance;
+ };
+ 
++GST_WL_API
++void gst_wl_window_ensure_alpha (GstWlWindow * self, gdouble alpha);
++
++GST_WL_API
++void gst_wl_window_ensure_layer (GstWlWindow * self,
++        GstWlWindowLayer layer);
++
+ GST_WL_API
+ void gst_wl_window_ensure_fullscreen (GstWlWindow * self, gboolean fullscreen);
+ 
+@@ -44,13 +58,13 @@ void gst_wl_window_ensure_fullscreen_for_output (GstWlWindow * self,
+ 
+ GST_WL_API
+ GstWlWindow *gst_wl_window_new_toplevel (GstWlDisplay * display,
+-        const GstVideoInfo * info, gboolean fullscreen, GMutex * render_lock,
+-        GstVideoRectangle * render_rectangle);
++        const GstVideoInfo * info, gboolean fullscreen, GstWlWindowLayer layer,
++        GMutex * render_lock, GstVideoRectangle * render_rectangle);
+ 
+ GST_WL_API
+ GstWlWindow * gst_wl_window_new_toplevel_full (GstWlDisplay * display, const GstVideoInfo * info,
+-        gboolean fullscreen,  const gchar * output_name, GMutex * render_lock,
+-        GstVideoRectangle * render_rectangle);
++        gboolean fullscreen,  const gchar * output_name, GstWlWindowLayer layer,
++        GMutex * render_lock, GstVideoRectangle * render_rectangle);
+ 
+ GST_WL_API
+ GstWlWindow *gst_wl_window_new_in_surface (GstWlDisplay * display,

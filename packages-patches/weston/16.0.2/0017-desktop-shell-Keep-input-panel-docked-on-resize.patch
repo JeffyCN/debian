@@ -1,0 +1,121 @@
+From df53a96366724663887343267b5c4db9035d2504 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Thu, 19 Nov 2026 13:12:52 +0800
+Subject: [PATCH] desktop-shell: Keep input panel docked on resize
+
+Re-dock the input panel to the bottom of its output whenever it
+commits a new buffer while mapped. Input method surfaces that
+change size between layouts would otherwise stay at the position
+of their first layout, leaving the panel floating or offscreen.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ desktop-shell/input-panel.c | 51 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 48 insertions(+), 3 deletions(-)
+
+diff --git a/desktop-shell/input-panel.c b/desktop-shell/input-panel.c
+index 15cdb3301..6f20533a2 100644
+--- a/desktop-shell/input-panel.c
++++ b/desktop-shell/input-panel.c
+@@ -47,9 +47,40 @@ struct input_panel_surface {
+ 	struct weston_view_animation *anim;
+ 
+ 	struct weston_output *output;
++	struct wl_listener output_destroy_listener;
+ 	uint32_t panel;
+ };
+ 
++static void
++input_panel_handle_output_destroy(struct wl_listener *listener, void *data)
++{
++	struct input_panel_surface *ipsurf =
++		container_of(listener, struct input_panel_surface,
++			     output_destroy_listener);
++
++	wl_list_remove(&ipsurf->output_destroy_listener.link);
++	wl_list_init(&ipsurf->output_destroy_listener.link);
++	ipsurf->output = NULL;
++}
++
++static void
++input_panel_surface_set_output(struct input_panel_surface *ipsurf,
++			       struct weston_output *output)
++{
++	if (ipsurf->output == output)
++		return;
++
++	wl_list_remove(&ipsurf->output_destroy_listener.link);
++	wl_list_init(&ipsurf->output_destroy_listener.link);
++	ipsurf->output = output;
++	if (output) {
++		ipsurf->output_destroy_listener.notify =
++			input_panel_handle_output_destroy;
++		wl_signal_add(&output->destroy_signal,
++			      &ipsurf->output_destroy_listener);
++	}
++}
++
+ static void
+ input_panel_slide_done(struct weston_view_animation *animation, void *data)
+ {
+@@ -106,7 +137,7 @@ show_input_panel_surface(struct input_panel_surface *ipsurf)
+ 		focus = weston_surface_get_main_surface(keyboard->focus);
+ 		if (!focus)
+ 			continue;
+-		ipsurf->output = focus->output;
++		input_panel_surface_set_output(ipsurf, focus->output);
+ 		if (calc_input_panel_position(ipsurf, &pos))
+ 			continue;
+ 
+@@ -188,12 +219,24 @@ input_panel_committed(struct weston_surface *surface,
+ {
+ 	struct input_panel_surface *ip_surface = surface->committed_private;
+ 	struct desktop_shell *shell = ip_surface->shell;
++	struct weston_coord_global pos, cur;
+ 
+ 	if (!weston_surface_has_content(surface))
+ 		return;
+ 
+-	if (weston_surface_is_mapped(surface))
++	if (weston_surface_is_mapped(surface)) {
++		/* Keep the panel docked to the bottom of its output
++		 * when the input method resizes its surface, otherwise
++		 * it would stay at the position of its first layout */
++		if (ip_surface->panel || !ip_surface->output ||
++		    calc_input_panel_position(ip_surface, &pos))
++			return;
++
++		cur = weston_view_get_pos_offset_global(ip_surface->view);
++		if (cur.c.x != pos.c.x || cur.c.y != pos.c.y)
++			weston_view_set_position(ip_surface->view, pos);
+ 		return;
++	}
+ 
+ 	weston_surface_map(surface);
+ 
+@@ -204,6 +247,7 @@ input_panel_committed(struct weston_surface *surface,
+ static void
+ destroy_input_panel_surface(struct input_panel_surface *input_panel_surface)
+ {
++	wl_list_remove(&input_panel_surface->output_destroy_listener.link);
+ 	wl_list_remove(&input_panel_surface->surface_destroy_listener.link);
+ 	wl_list_remove(&input_panel_surface->link);
+ 
+@@ -263,6 +307,7 @@ create_input_panel_surface(struct desktop_shell *shell,
+ 		      &input_panel_surface->surface_destroy_listener);
+ 
+ 	wl_list_init(&input_panel_surface->link);
++	wl_list_init(&input_panel_surface->output_destroy_listener.link);
+ 
+ 	return input_panel_surface;
+ }
+@@ -282,7 +327,7 @@ input_panel_surface_set_toplevel(struct wl_client *client,
+ 		wl_list_insert(&shell->input_panel.surfaces,
+ 			&input_panel_surface->link);
+ 
+-		input_panel_surface->output = head->output;
++		input_panel_surface_set_output(input_panel_surface, head->output);
+ 		input_panel_surface->panel = 0;
+ 	}
+ }

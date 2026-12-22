@@ -1,0 +1,2101 @@
+From 56f954e8d185d264f9cbf7246ae5c76202231005 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 20 Nov 2026 15:00:00 +0800
+Subject: [PATCH] clients/keyboard: Rework virtual keyboard for touch panels
+ with optional AOSP pinyin
+
+Rework weston-keyboard into a docked touch keyboard spanning full
+output width with near-square keys, one-shot shift, dark/light themes
+(WESTON_KEYBOARD_THEME), and a hide key, plus an optional standalone
+AOSP pinyin decoder backend (-Dkeyboard-pinyin=true).
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ clients/keyboard.c  | 1595 +++++++++++++++++++++++++++++++++++--------
+ clients/meson.build |   10 +-
+ meson_options.txt   |    6 +
+ 3 files changed, 1332 insertions(+), 279 deletions(-)
+
+diff --git a/clients/keyboard.c b/clients/keyboard.c
+index 49b94baae..8b7955607 100644
+--- a/clients/keyboard.c
++++ b/clients/keyboard.c
+@@ -30,8 +30,11 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <errno.h>
++#include <math.h>
++#include <time.h>
+ 
+ #include <linux/input.h>
++#include <wayland-client.h>
+ #include <cairo.h>
+ 
+ #include "window.h"
+@@ -39,6 +42,12 @@
+ #include "text-input-unstable-v1-client-protocol.h"
+ #include "shared/xalloc.h"
+ 
++#ifdef HAVE_PINYIN
++#include <pinyinime_c.h>
++#define PINYIN_DICT_PATH "/usr/share/pinyinime/dict_pinyin.dat"
++#define PINYIN_CAND_NUM 4
++#endif
++
+ struct keyboard;
+ 
+ struct virtual_keyboard {
+@@ -48,7 +57,6 @@ struct virtual_keyboard {
+ 	struct display *display;
+ 	struct output *output;
+ 	char *preedit_string;
+-	uint32_t preedit_style;
+ 	struct {
+ 		xkb_mod_mask_t shift_mask;
+ 	} keysym;
+@@ -58,10 +66,44 @@ struct virtual_keyboard {
+ 	char *preferred_language;
+ 	char *surrounding_text;
+ 	uint32_t surrounding_cursor;
++	bool has_surrounding_text;
+ 	struct keyboard *keyboard;
+ 	bool toplevel;
+ 	bool overlay;
+ 	struct zwp_input_panel_surface_v1 *ips;
++
++	/* Keyboard geometry in logical output coordinates */
++	int output_width;
++	int output_height;
++	double key_width;
++	double key_height;
++	int window_width;
++	int window_height;
++	int requested_width;
++	int requested_height;
++	bool hidden;
++	struct wl_region *empty_region;
++
++#ifdef HAVE_PINYIN
++	/* Chinese pinyin input state. pinyin_buf is the raw letter
++	 * buffer owned by the client; the engine re-searches the full
++	 * string on every change (im_add_letter cannot segment input
++	 * like "niha"). cand_* cache the first PINYIN_CAND_NUM
++	 * candidates for drawing and hit testing. */
++	bool chinese_mode;
++	bool engine_ok;
++	bool symbols_suppress_cand;
++	bool fullwidth_mode;
++	char pinyin_buf[64];
++	size_t cand_count;
++	size_t cand_offset;
++	bool cand_drag;
++	bool cand_moved;
++	int cand_press_idx;
++	float cand_drag_x;
++	char cand_utf8[PINYIN_CAND_NUM][192];
++	unsigned short cand_utf16[PINYIN_CAND_NUM][64];
++#endif
+ };
+ 
+ enum key_type {
+@@ -71,12 +113,9 @@ enum key_type {
+ 	keytype_space,
+ 	keytype_switch,
+ 	keytype_symbols,
+-	keytype_tab,
+-	keytype_arrow_up,
+-	keytype_arrow_left,
+-	keytype_arrow_right,
+-	keytype_arrow_down,
+-	keytype_style
++	keytype_hide,
++	keytype_lang,
++	keytype_width
+ };
+ 
+ struct key {
+@@ -86,7 +125,7 @@ struct key {
+ 	char *uppercase;
+ 	char *symbol;
+ 
+-	unsigned int width;
++	double width;
+ };
+ 
+ struct layout {
+@@ -100,127 +139,122 @@ struct layout {
+ 	uint32_t text_direction;
+ };
+ 
++/*
++ * Layout modelled after common docked touch keyboards: 10 columns of
++ * letters with the accessory keys wrapped onto the lower rows, a
++ * symbols page behind the "?123" key, and a hide key at the bottom
++ * left corner.  Key widths are relative to one column.
++ */
++
++/* The space key absorbs the CN key width when the pinyin engine is
++ * not built, so the bottom row always spans all 10 columns.
++ * In numeric_keys, Enter absorbs the Fw key width on row 3 instead. */
++#ifdef HAVE_PINYIN
++#define SPACE_KEY_WIDTH 4.2
++#define NUMERIC_ENTER_WIDTH 1.5
++#else
++#define SPACE_KEY_WIDTH 5.4
++#define NUMERIC_ENTER_WIDTH 3.0
++#endif
++#define NUMERIC_SPACE_WIDTH 4.2
++
+ static const struct key normal_keys[] = {
+-	{ keytype_default, "q", "Q", "1", 1},
+-	{ keytype_default, "w", "W", "2", 1},
+-	{ keytype_default, "e", "E", "3", 1},
+-	{ keytype_default, "r", "R", "4", 1},
+-	{ keytype_default, "t", "T", "5", 1},
+-	{ keytype_default, "y", "Y", "6", 1},
+-	{ keytype_default, "u", "U", "7", 1},
+-	{ keytype_default, "i", "I", "8", 1},
+-	{ keytype_default, "o", "O", "9", 1},
+-	{ keytype_default, "p", "P", "0", 1},
+-	{ keytype_backspace, "<--", "<--", "<--", 2},
+-
+-	{ keytype_tab, "->|", "->|", "->|", 1},
+-	{ keytype_default, "a", "A", "-", 1},
+-	{ keytype_default, "s", "S", "@", 1},
+-	{ keytype_default, "d", "D", "*", 1},
+-	{ keytype_default, "f", "F", "^", 1},
+-	{ keytype_default, "g", "G", ":", 1},
+-	{ keytype_default, "h", "H", ";", 1},
+-	{ keytype_default, "j", "J", "(", 1},
+-	{ keytype_default, "k", "K", ")", 1},
+-	{ keytype_default, "l", "L", "~", 1},
+-	{ keytype_enter, "Enter", "Enter", "Enter", 2},
+-
+-	{ keytype_switch, "ABC", "abc", "ABC", 2},
+-	{ keytype_default, "z", "Z", "/", 1},
+-	{ keytype_default, "x", "X", "\'", 1},
+-	{ keytype_default, "c", "C", "\"", 1},
+-	{ keytype_default, "v", "V", "+", 1},
+-	{ keytype_default, "b", "B", "=", 1},
+-	{ keytype_default, "n", "N", "?", 1},
+-	{ keytype_default, "m", "M", "!", 1},
+-	{ keytype_default, ",", ",", "\\", 1},
+-	{ keytype_default, ".", ".", "|", 1},
+-	{ keytype_switch, "ABC", "abc", "ABC", 1},
+-
+-	{ keytype_symbols, "?123", "?123", "abc", 1},
+-	{ keytype_space, "", "", "", 5},
+-	{ keytype_arrow_up, "/\\", "/\\", "/\\", 1},
+-	{ keytype_arrow_left, "<", "<", "<", 1},
+-	{ keytype_arrow_right, ">", ">", ">", 1},
+-	{ keytype_arrow_down, "\\/", "\\/", "\\/", 1},
+-	{ keytype_style, "", "", "", 2}
++	{ keytype_default, "q", "Q", "1", 1.0},
++	{ keytype_default, "w", "W", "2", 1.0},
++	{ keytype_default, "e", "E", "3", 1.0},
++	{ keytype_default, "r", "R", "4", 1.0},
++	{ keytype_default, "t", "T", "5", 1.0},
++	{ keytype_default, "y", "Y", "6", 1.0},
++	{ keytype_default, "u", "U", "7", 1.0},
++	{ keytype_default, "i", "I", "8", 1.0},
++	{ keytype_default, "o", "O", "9", 1.0},
++	{ keytype_default, "p", "P", "0", 1.0},
++
++	{ keytype_default, "a", "A", "-", 1.0},
++	{ keytype_default, "s", "S", "@", 1.0},
++	{ keytype_default, "d", "D", "*", 1.0},
++	{ keytype_default, "f", "F", "^", 1.0},
++	{ keytype_default, "g", "G", ":", 1.0},
++	{ keytype_default, "h", "H", ";", 1.0},
++	{ keytype_default, "j", "J", "(", 1.0},
++	{ keytype_default, "k", "K", ")", 1.0},
++	{ keytype_default, "l", "L", "~", 1.0},
++	{ keytype_backspace, "<-", "<-", "<-", 1.0},
++
++	{ keytype_switch, "ABC", "abc", "ABC", 1.5},
++	{ keytype_default, "z", "Z", "/", 1.0},
++	{ keytype_default, "x", "X", "\'", 1.0},
++	{ keytype_default, "c", "C", "\"", 1.0},
++	{ keytype_default, "v", "V", "+", 1.0},
++	{ keytype_default, "b", "B", "=", 1.0},
++	{ keytype_default, "n", "N", "?", 1.0},
++	{ keytype_default, "m", "M", "!", 1.0},
++	{ keytype_enter, "Enter", "Enter", "Enter", 1.5},
++
++	{ keytype_symbols, "?123", "?123", "abc", 1.3},
++#ifdef HAVE_PINYIN
++	{ keytype_lang, "CN", "CN", "CN", 1.2},
++#endif
++	{ keytype_default, ",", ",", "\\", 0.8},
++	{ keytype_space, "", "", "", SPACE_KEY_WIDTH},
++	{ keytype_default, ".", ".", "|", 1.0},
++	{ keytype_hide, "Hide", "Hide", "Hide", 1.5}
+ };
+ 
++/*
++ * Numeric/symbols layout for DIGITS/NUMBER fields. Mirrors the letters
++ * layout's functional-key geography so muscle memory carries over:
++ * BackSpace at the right end of row 2, Enter at the right end of row 3,
++ * space + Hide in row 4; row 1 keeps the digits in the letters-page
++ * symbol-row positions.
++ */
+ static const struct key numeric_keys[] = {
+-	{ keytype_default, "1", "1", "1", 1},
+-	{ keytype_default, "2", "2", "2", 1},
+-	{ keytype_default, "3", "3", "3", 1},
+-	{ keytype_default, "4", "4", "4", 1},
+-	{ keytype_default, "5", "5", "5", 1},
+-	{ keytype_default, "6", "6", "6", 1},
+-	{ keytype_default, "7", "7", "7", 1},
+-	{ keytype_default, "8", "8", "8", 1},
+-	{ keytype_default, "9", "9", "9", 1},
+-	{ keytype_default, "0", "0", "0", 1},
+-	{ keytype_backspace, "<--", "<--", "<--", 2},
+-
+-	{ keytype_space, "", "", "", 4},
+-	{ keytype_enter, "Enter", "Enter", "Enter", 2},
+-	{ keytype_arrow_up, "/\\", "/\\", "/\\", 1},
+-	{ keytype_arrow_left, "<", "<", "<", 1},
+-	{ keytype_arrow_right, ">", ">", ">", 1},
+-	{ keytype_arrow_down, "\\/", "\\/", "\\/", 1},
+-	{ keytype_style, "", "", "", 2}
+-};
+-
+-static const struct key arabic_keys[] = {
+-	{ keytype_default, "ض", "ﹶ", "۱", 1},
+-	{ keytype_default, "ص", "ﹰ", "۲", 1},
+-	{ keytype_default, "ث", "ﹸ", "۳", 1},
+-	{ keytype_default, "ق", "ﹲ", "۴", 1},
+-	{ keytype_default, "ف", "ﻹ", "۵", 1},
+-	{ keytype_default, "غ", "ﺇ", "۶", 1},
+-	{ keytype_default, "ع", "`", "۷", 1},
+-	{ keytype_default, "ه", "٪", "۸", 1},
+-	{ keytype_default, "خ", ">", "۹", 1},
+-	{ keytype_default, "ح", "<", "۰", 1},
+-	{ keytype_backspace, "-->", "-->", "-->", 2},
+-
+-	{ keytype_tab, "->|", "->|", "->|", 1},
+-	{ keytype_default, "ش", "ﹺ", "ﹼ", 1},
+-	{ keytype_default, "س", "ﹴ", "!", 1},
+-	{ keytype_default, "ي", "[", "@", 1},
+-	{ keytype_default, "ب", "]", "#", 1},
+-	{ keytype_default, "ل", "ﻷ", "$", 1},
+-	{ keytype_default, "ا", "أ", "%", 1},
+-	{ keytype_default, "ت", "-", "^", 1},
+-	{ keytype_default, "ن", "x", "&", 1},
+-	{ keytype_default, "م", "/", "*", 1},
+-	{ keytype_default, "ك", ":", "_", 1},
+-	{ keytype_default, "د", "\"", "+", 1},
+-	{ keytype_enter, "Enter", "Enter", "Enter", 2},
+-
+-	{ keytype_switch, "Shift", "Base", "Shift", 2},
+-	{ keytype_default, "ئ", "~", ")", 1},
+-	{ keytype_default, "ء", "°", "(", 1},
+-	{ keytype_default, "ؤ", "{", "\"", 1},
+-	{ keytype_default, "ر", "}", "\'", 1},
+-	{ keytype_default, "ى", "ﺁ", "؟", 1},
+-	{ keytype_default, "ة", "'", "!", 1},
+-	{ keytype_default, "و", ",", ";", 1},
+-	{ keytype_default, "ﺯ", ".", "\\", 1},
+-	{ keytype_default, "ظ", "؟", "=", 1},
+-	{ keytype_switch, "Shift", "Base", "Shift", 2},
+-
+-	{ keytype_symbols, "؟٣٢١", "؟٣٢١", "Base", 1},
+-	{ keytype_default, "ﻻ", "ﻵ", "|", 1},
+-	{ keytype_default, ",", "،", "،", 1},
+-	{ keytype_space, "", "", "", 6},
+-	{ keytype_default, ".", "ذ", "]", 1},
+-	{ keytype_default, "ط", "ﺝ", "[", 1},
+-	{ keytype_style, "", "", "", 2}
++	{ keytype_default, "1", "1", "1", 1.0},
++	{ keytype_default, "2", "2", "2", 1.0},
++	{ keytype_default, "3", "3", "3", 1.0},
++	{ keytype_default, "4", "4", "4", 1.0},
++	{ keytype_default, "5", "5", "5", 1.0},
++	{ keytype_default, "6", "6", "6", 1.0},
++	{ keytype_default, "7", "7", "7", 1.0},
++	{ keytype_default, "8", "8", "8", 1.0},
++	{ keytype_default, "9", "9", "9", 1.0},
++	{ keytype_default, "0", "0", "0", 1.0},
++
++	{ keytype_default, ".", ".", ".", 1.0},
++	{ keytype_default, ",", ",", ",", 1.0},
++	{ keytype_default, "-", "-", "-", 1.0},
++	{ keytype_default, "+", "+", "+", 1.0},
++	{ keytype_default, "*", "*", "*", 1.0},
++	{ keytype_default, "/", "/", "/", 1.0},
++	{ keytype_default, ":", ":", ":", 1.0},
++	{ keytype_default, ";", ";", ";", 1.0},
++	{ keytype_default, "(", "(", "(", 1.0},
++	{ keytype_backspace, "<-", "<-", "<-", 1.0},
++
++#ifdef HAVE_PINYIN
++	{ keytype_width, "Fw", "Fw", "Fw", 1.5},
++#endif
++	{ keytype_default, ")", ")", ")", 1.0},
++	{ keytype_default, "=", "=", "=", 1.0},
++	{ keytype_default, "%", "%", "%", 1.0},
++	{ keytype_default, "#", "#", "#", 1.0},
++	{ keytype_default, "@", "@", "@", 1.0},
++	{ keytype_default, "&", "&", "&", 1.0},
++	{ keytype_default, "?", "?", "?", 1.0},
++	{ keytype_enter, "Enter", "Enter", "Enter", NUMERIC_ENTER_WIDTH},
++
++	{ keytype_default, "<", "<", "<", 1.3},
++	{ keytype_default, ">", ">", ">", 1.2},
++	{ keytype_default, "|", "|", "|", 0.8},
++	{ keytype_space, "", "", "", NUMERIC_SPACE_WIDTH},
++	{ keytype_default, "!", "!", "!", 1.0},
++	{ keytype_hide, "Hide", "Hide", "Hide", 1.5}
+ };
+ 
+-
+ static const struct layout normal_layout = {
+ 	normal_keys,
+ 	sizeof(normal_keys) / sizeof(*normal_keys),
+-	12,
++	10,
+ 	4,
+ 	"en",
+ 	ZWP_TEXT_INPUT_V1_TEXT_DIRECTION_LTR
+@@ -229,47 +263,77 @@ static const struct layout normal_layout = {
+ static const struct layout numeric_layout = {
+ 	numeric_keys,
+ 	sizeof(numeric_keys) / sizeof(*numeric_keys),
+-	12,
+-	2,
++	10,
++	4,
+ 	"en",
+ 	ZWP_TEXT_INPUT_V1_TEXT_DIRECTION_LTR
+ };
+ 
+-static const struct layout arabic_layout = {
+-	arabic_keys,
+-	sizeof(arabic_keys) / sizeof(*arabic_keys),
+-	13,
+-	4,
+-	"ar",
+-	ZWP_TEXT_INPUT_V1_TEXT_DIRECTION_RTL
++enum keyboard_state {
++	KEYBOARD_STATE_DEFAULT,
++	KEYBOARD_STATE_UPPERCASE,
++	KEYBOARD_STATE_SYMBOLS
+ };
+ 
+-static const char *style_labels[] = {
+-	"default",
+-	"none",
+-	"active",
+-	"inactive",
+-	"highlight",
+-	"underline",
+-	"selection",
+-	"incorrect"
++/*
++ * Geometry tuned after common docked soft keyboards (ChromeOS tablet,
++ * Gboard): the keyboard spans the full output width and is split into
++ * columns of near-square keys, while the total height stays within a
++ * fraction of the output height.  Both knobs are overridable with
++ * WESTON_KEYBOARD_HEIGHT_PCT and WESTON_KEYBOARD_HEIGHT.
++ */
++static const double key_aspect = 0.9;
++static const double key_gap_ratio = 0.05;
++static const double key_radius_ratio = 0.14;
++static const double font_height_ratio = 0.42;
++static const double default_height_pct = 33.0;
++
++/* Keyboard color themes, selected via WESTON_KEYBOARD_THEME=dark|light. */
++struct keyboard_theme {
++	double bg[3];
++	double key[3];
++	double key_special[3];
++	double key_pressed[3];
++	double text[3];
++	double text_pressed[3];
++	double cand_bg[4];
+ };
+ 
+-static const double key_width = 60;
+-static const double key_height = 50;
++/* Dark theme (default), after the ChromeOS dark keyboard. */
++static const struct keyboard_theme theme_dark = {
++	{0.125, 0.129, 0.141},		/* bg */
++	{0.235, 0.251, 0.263},		/* key */
++	{0.373, 0.388, 0.408},		/* key_special */
++	{0.541, 0.706, 0.973},		/* key_pressed */
++	{0.910, 0.918, 0.929},		/* text */
++	{0.125, 0.129, 0.141},		/* text_pressed */
++	{0.176, 0.184, 0.200, 0.9},	/* cand_bg */
++};
+ 
+-enum keyboard_state {
+-	KEYBOARD_STATE_DEFAULT,
+-	KEYBOARD_STATE_UPPERCASE,
+-	KEYBOARD_STATE_SYMBOLS
++/* Light theme, after the Gboard/iOS light gray keyboard. */
++static const struct keyboard_theme theme_light = {
++	{0.816, 0.831, 0.859},		/* bg */
++	{1.000, 1.000, 1.000},		/* key */
++	{0.678, 0.706, 0.749},		/* key_special */
++	{0.659, 0.780, 0.980},		/* key_pressed */
++	{0.106, 0.106, 0.118},		/* text */
++	{0.055, 0.165, 0.345},		/* text_pressed */
++	{1.000, 1.000, 1.000, 0.9},	/* cand_bg */
+ };
+ 
++static const struct keyboard_theme *keyboard_theme = &theme_dark;
++
+ struct keyboard {
+ 	struct virtual_keyboard *keyboard;
+ 	struct window *window;
+ 	struct widget *widget;
+ 
+ 	enum keyboard_state state;
++	const struct key *pressed_key;
++
++	/* Caps lock latch for the Shift key: first tap arms one-shot
++	 * uppercase, second tap locks it, third tap releases. */
++	bool shift_locked;
+ };
+ 
+ static void __attribute__ ((format (printf, 1, 2)))
+@@ -284,61 +348,233 @@ dbg(const char *fmt, ...)
+ #endif
+ }
+ 
++#ifdef HAVE_PINYIN
++/* Mapping from ASCII punctuation to full-width forms used in
++ * Chinese mode. Returns NULL when the label has no mapping. */
++static const char *
++fullwidth_symbol(const char *s)
++{
++	static const struct { const char *half, *full; } map[] = {
++		{ ",",	"\xEF\xBC\x8C" },	/* U+FF0C */
++		{ ".",	"\xE3\x80\x82" },	/* U+3002 */
++		{ "-",	"\xEF\xBC\x8D" },	/* U+FF0D */
++		{ "@",	"\xEF\xBC\xA0" },	/* U+FF20 */
++		{ "*",	"\xEF\xBC\x8A" },	/* U+FF0A */
++		{ "^",	"\xEF\xBC\xBE" },	/* U+FF3E */
++		{ ":",	"\xEF\xBC\x9A" },	/* U+FF1A */
++		{ ";",	"\xEF\xBC\x9B" },	/* U+FF1B */
++		{ "(",	"\xEF\xBC\x88" },	/* U+FF08 */
++		{ ")",	"\xEF\xBC\x89" },	/* U+FF09 */
++		{ "~",	"\xEF\xBD\x9E" },	/* U+FF5E */
++		{ "/",	"\xEF\xBC\x8F" },	/* U+FF0F */
++		{ "'",	"\xEF\xBC\x87" },	/* U+FF07 */
++		{ "\"",	"\xEF\xBC\x82" },	/* U+FF02 */
++		{ "+",	"\xEF\xBC\x8B" },	/* U+FF0B */
++		{ "=",	"\xEF\xBC\x9D" },	/* U+FF1D */
++		{ "?",	"\xEF\xBC\x9F" },	/* U+FF1F */
++		{ "!",	"\xEF\xBC\x81" },	/* U+FF01 */
++		{ "\\",	"\xEF\xBC\xBC" },	/* U+FF3C */
++		{ "|",	"\xEF\xBD\x9C" },	/* U+FF5C */
++		{ "<",	"\xEF\xBC\x9C" },	/* U+FF1C */
++		{ ">",	"\xEF\xBC\x9E" },	/* U+FF1E */
++		{ "%",	"\xEF\xBC\x85" },	/* U+FF05 */
++		{ "#",	"\xEF\xBC\x83" },	/* U+FF03 */
++		{ "&",	"\xEF\xBC\x86" },	/* U+FF06 */
++		/* Digits stay half-width in full-width mode: numeric
++		 * fields must keep parseable ASCII digits. */
++	};
++	size_t i;
++
++	if (!s)
++		return NULL;
++	for (i = 0; i < sizeof(map) / sizeof(map[0]); ++i)
++		if (strcmp(s, map[i].half) == 0)
++			return map[i].full;
++	return NULL;
++}
++#endif
++
++static const struct layout *get_current_layout(struct virtual_keyboard *keyboard);
++
+ static const char *
+ label_from_key(struct keyboard *keyboard,
+ 	       const struct key *key)
+ {
+-	if (key->key_type == keytype_style)
+-		return style_labels[keyboard->keyboard->preedit_style];
++	const char *label = "";
++
++#ifdef HAVE_PINYIN
++	if (key->key_type == keytype_lang)
++		return keyboard->keyboard->chinese_mode ? "CN" : "EN";
++#endif
++	if (key->key_type == keytype_switch) {
++#ifdef HAVE_PINYIN
++		/* On the symbols page this key toggles full/half width
++		 * instead of shifting (the "abc" key returns to letters). */
++		if (keyboard->state == KEYBOARD_STATE_SYMBOLS)
++			return keyboard->keyboard->fullwidth_mode
++				? "\xE2\x97\x8F"	/* U+25CF */
++				: "\xE2\x97\x90";	/* U+25D0 */
++		if (keyboard->keyboard->chinese_mode)
++			return "'";
++#endif
++		return "Shift";
++	}
++#ifdef HAVE_PINYIN
++	/* Full/half-width toggle, after the classic Chinese IME icons:
++	 * a full circle means full width, a half circle half width. */
++	if (key->key_type == keytype_width)
++		return keyboard->keyboard->fullwidth_mode
++			? "\xE2\x97\x8F"	/* U+25CF full circle */
++			: "\xE2\x97\x90";	/* U+25D0 half circle */
++#endif
+ 
+ 	switch(keyboard->state) {
+ 	case KEYBOARD_STATE_DEFAULT:
+-		return key->label;
++		label = key->label;
++		break;
+ 	case KEYBOARD_STATE_UPPERCASE:
+-		return key->uppercase;
++		label = key->uppercase;
++		break;
+ 	case KEYBOARD_STATE_SYMBOLS:
+-		return key->symbol;
++		label = key->symbol;
++		break;
++	}
++
++#ifdef HAVE_PINYIN
++	/* Keep the shown glyphs in step with the commit mapping: the
++	 * symbols page follows the explicit width latch, the Chinese
++	 * letters page stays full width, and a latched numeric page
++	 * previews full-width digits. */
++	if (get_current_layout(keyboard->keyboard) == &normal_layout) {
++		const char *fw = NULL;
++
++		if (keyboard->state == KEYBOARD_STATE_SYMBOLS) {
++			if (keyboard->keyboard->fullwidth_mode)
++				fw = fullwidth_symbol(label);
++		} else if (keyboard->keyboard->chinese_mode) {
++			fw = fullwidth_symbol(label);
++		}
++		if (fw)
++			return fw;
++	} else if (keyboard->keyboard->fullwidth_mode &&
++		   get_current_layout(keyboard->keyboard) ==
++		   &numeric_layout) {
++		const char *fw = fullwidth_symbol(label);
++
++		if (fw)
++			return fw;
+ 	}
++#endif
+ 
+-	return "";
++	return label;
++}
++
++static bool
++is_special_key(const struct key *key)
++{
++	switch (key->key_type) {
++	case keytype_default:
++	case keytype_space:
++		return false;
++	default:
++		return true;
++	}
++}
++
++static void
++rounded_rectangle(cairo_t *cr, double x, double y, double width,
++		  double height, double radius)
++{
++	cairo_new_sub_path(cr);
++	cairo_arc(cr, x + width - radius, y + radius, radius,
++		  -M_PI / 2, 0);
++	cairo_arc(cr, x + width - radius, y + height - radius, radius,
++		  0, M_PI / 2);
++	cairo_arc(cr, x + radius, y + height - radius, radius,
++		  M_PI / 2, M_PI);
++	cairo_arc(cr, x + radius, y + radius, radius,
++		  M_PI, 3 * M_PI / 2);
++	cairo_close_path(cr);
++}
++
++static void
++draw_chevron(cairo_t *cr, double x, double y, double size, int direction,
++	     const double *color)
++{
++	cairo_set_source_rgb(cr, color[0], color[1], color[2]);
++	cairo_set_line_width(cr, size * 0.4);
++	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
++	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
++
++	if (direction == 0) {
++		cairo_move_to(cr, x - size, y - size * 0.45);
++		cairo_line_to(cr, x, y + size * 0.45);
++		cairo_line_to(cr, x + size, y - size * 0.45);
++	} else if (direction == 1) {
++		cairo_move_to(cr, x + size * 0.45, y - size);
++		cairo_line_to(cr, x - size * 0.45, y);
++		cairo_line_to(cr, x + size * 0.45, y + size);
++	} else {
++		cairo_move_to(cr, x - size * 0.45, y - size);
++		cairo_line_to(cr, x + size * 0.45, y);
++		cairo_line_to(cr, x - size * 0.45, y + size);
++	}
++	cairo_stroke(cr);
+ }
+ 
+ static void
+ draw_key(struct keyboard *keyboard,
+ 	 const struct key *key,
+ 	 cairo_t *cr,
+-	 unsigned int row,
+-	 unsigned int col)
++	 double x, double y, double gap)
+ {
++	struct virtual_keyboard *virtual_keyboard = keyboard->keyboard;
+ 	const char *label;
+ 	cairo_text_extents_t extents;
++	const double *fill, *text_color;
++	double width = key->width * virtual_keyboard->key_width;
++	double height = virtual_keyboard->key_height;
++	double radius = height * key_radius_ratio;
++
++	/* The Shift key stays highlighted while uppercase is latched. */
++	if (keyboard->pressed_key == key ||
++	    (key->key_type == keytype_switch &&
++	     keyboard->state == KEYBOARD_STATE_UPPERCASE)) {
++		fill = keyboard_theme->key_pressed;
++		text_color = keyboard_theme->text_pressed;
++	} else if (is_special_key(key)) {
++		fill = keyboard_theme->key_special;
++		text_color = keyboard_theme->text;
++	} else {
++		fill = keyboard_theme->key;
++		text_color = keyboard_theme->text;
++	}
+ 
+-	cairo_save(cr);
+-	cairo_rectangle(cr,
+-			col * key_width, row * key_height,
+-			key->width * key_width, key_height);
+-	cairo_clip(cr);
++	rounded_rectangle(cr,
++			  x + gap, y + gap,
++			  width - 2 * gap, height - 2 * gap,
++			  radius);
++	cairo_set_source_rgb(cr, fill[0], fill[1], fill[2]);
++	cairo_fill(cr);
+ 
+-	/* Paint frame */
+-	cairo_rectangle(cr,
+-			col * key_width, row * key_height,
+-			key->width * key_width, key_height);
+-	cairo_set_line_width(cr, 3);
+-	cairo_stroke(cr);
++	if (key->key_type == keytype_hide) {
++		draw_chevron(cr, x + width / 2.0, y + height / 2.0,
++			     height * 0.16, 0, text_color);
++		return;
++	}
+ 
+ 	/* Paint text */
+ 	label = label_from_key(keyboard, key);
+-	cairo_text_extents(cr, label, &extents);
++	if (!label[0])
++		return;
+ 
+-	cairo_translate(cr,
+-			col * key_width,
+-			row * key_height);
+-	cairo_translate(cr,
+-			(key->width * key_width - extents.width) / 2,
+-			(key_height - extents.y_bearing) / 2);
++	cairo_text_extents(cr, label, &extents);
++	cairo_set_source_rgb(cr,
++			     text_color[0], text_color[1], text_color[2]);
++	cairo_move_to(cr,
++		      x + (width - extents.width) / 2 - extents.x_bearing,
++		      y + (height - extents.height) / 2 - extents.y_bearing);
+ 	cairo_show_text(cr, label);
+-
+-	cairo_restore(cr);
+ }
+ 
+ static const struct layout *
+@@ -349,14 +585,24 @@ get_current_layout(struct virtual_keyboard *keyboard)
+ 		case ZWP_TEXT_INPUT_V1_CONTENT_PURPOSE_NUMBER:
+ 			return &numeric_layout;
+ 		default:
+-			if (keyboard->preferred_language &&
+-			    strcmp(keyboard->preferred_language, "ar") == 0)
+-				return &arabic_layout;
+-			else
+-				return &normal_layout;
++			return &normal_layout;
+ 	}
+ }
+ 
++#ifdef HAVE_PINYIN
++/* In Chinese mode row 0 is the candidate strip and the key rows
++ * start one row lower. When the symbols page is active we suppress
++ * the candidate strip while keeping Chinese mode. Numeric-purpose
++ * fields never feed pinyin, so they show no strip either. */
++static int
++candidate_row(struct virtual_keyboard *vk)
++{
++	return vk->chinese_mode && vk->engine_ok &&
++	       !vk->symbols_suppress_cand &&
++	       get_current_layout(vk) == &normal_layout ? 1 : 0;
++}
++#endif
++
+ static void
+ redraw_handler(struct widget *widget, void *data)
+ {
+@@ -365,8 +611,10 @@ redraw_handler(struct widget *widget, void *data)
+ 	struct rectangle allocation;
+ 	cairo_t *cr;
+ 	unsigned int i;
+-	unsigned int row = 0, col = 0;
+ 	const struct layout *layout;
++	double row = 0, col = 0;
++	double gap;
++	int bar = 0;
+ 
+ 	layout = get_current_layout(keyboard->keyboard);
+ 
+@@ -374,24 +622,91 @@ redraw_handler(struct widget *widget, void *data)
+ 	widget_get_allocation(keyboard->widget, &allocation);
+ 
+ 	cr = cairo_create(surface);
+-	cairo_rectangle(cr, allocation.x, allocation.y, allocation.width, allocation.height);
++	cairo_rectangle(cr, allocation.x, allocation.y,
++			allocation.width, allocation.height);
+ 	cairo_clip(cr);
+ 
+-	cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+-	cairo_set_font_size(cr, 16);
+-
+ 	cairo_translate(cr, allocation.x, allocation.y);
+ 
++	if (keyboard->keyboard->hidden) {
++		/* Hidden keyboard paints a fully transparent frame, so
++		 * the panel stays mapped but lets every touch pass
++		 * through its empty input region */
++		cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
++		cairo_set_source_rgba(cr, 0, 0, 0, 0);
++		cairo_paint(cr);
++		cairo_destroy(cr);
++		cairo_surface_destroy(surface);
++		return;
++	}
++
++	cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
++			       CAIRO_FONT_WEIGHT_BOLD);
++	cairo_set_font_size(cr,
++			    keyboard->keyboard->key_height * font_height_ratio);
++
+ 	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+-	cairo_set_source_rgba(cr, 1, 1, 1, 0.75);
+-	cairo_rectangle(cr, 0, 0, layout->columns * key_width, layout->rows * key_height);
+-	cairo_paint(cr);
++	cairo_set_source_rgb(cr,
++			     keyboard_theme->bg[0],
++			     keyboard_theme->bg[1],
++			     keyboard_theme->bg[2]);
++	cairo_rectangle(cr, 0, 0, allocation.width, allocation.height);
++	cairo_fill(cr);
+ 
+ 	cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+ 
++	gap = keyboard->keyboard->key_width * key_gap_ratio;
++
++#ifdef HAVE_PINYIN
++	bar = candidate_row(keyboard->keyboard);
++	if (bar) {
++		cairo_text_extents_t extents;
++		double kw = keyboard->keyboard->key_width;
++		double cw = kw * 2.0;
++		double kh = keyboard->keyboard->key_height;
++
++		/* Semi-transparent rounded strip behind the candidates */
++		cairo_set_source_rgba(cr, keyboard_theme->cand_bg[0],
++				      keyboard_theme->cand_bg[1],
++				      keyboard_theme->cand_bg[2],
++				      keyboard_theme->cand_bg[3]);
++		rounded_rectangle(cr,
++				  kw * 0.08, gap,
++				  allocation.width - kw * 0.16,
++				  kh - 2 * gap, kh * key_radius_ratio);
++		cairo_fill(cr);
++
++		if (keyboard->keyboard->cand_offset > 0)
++			draw_chevron(cr, kw / 2.0, kh / 2.0,
++				     kh * 0.14, 1, keyboard_theme->text);
++		if (keyboard->keyboard->cand_offset + PINYIN_CAND_NUM <
++		    keyboard->keyboard->cand_count)
++			draw_chevron(cr, 10 * kw - kw / 2.0, kh / 2.0,
++				     kh * 0.14, 2, keyboard_theme->text);
++
++		for (i = 0; i < PINYIN_CAND_NUM; ++i) {
++			if (!keyboard->keyboard->cand_utf8[i][0])
++				continue;
++			cairo_text_extents(cr, keyboard->keyboard->cand_utf8[i],
++					   &extents);
++			cairo_set_source_rgb(cr, keyboard_theme->text[0],
++					     keyboard_theme->text[1],
++					     keyboard_theme->text[2]);
++			cairo_move_to(cr,
++				      kw + i * cw + (cw - extents.width) / 2 -
++				      extents.x_bearing,
++				      (kh - extents.height) / 2 -
++				      extents.y_bearing);
++			cairo_show_text(cr, keyboard->keyboard->cand_utf8[i]);
++		}
++	}
++#endif
++
+ 	for (i = 0; i < layout->count; ++i) {
+-		cairo_set_source_rgb(cr, 0, 0, 0);
+-		draw_key(keyboard, &layout->keys[i], cr, row, col);
++		draw_key(keyboard, &layout->keys[i], cr,
++			 col * keyboard->keyboard->key_width,
++			 (row + bar) * keyboard->keyboard->key_height,
++			 gap);
+ 		col += layout->keys[i].width;
+ 		if (col >= layout->columns) {
+ 			row += 1;
+@@ -439,16 +754,13 @@ virtual_keyboard_commit_preedit(struct virtual_keyboard *keyboard)
+ 						  keyboard->serial,
+ 						  keyboard->preedit_string);
+ 
+-	if (keyboard->surrounding_text) {
++	if (keyboard->has_surrounding_text && keyboard->surrounding_text) {
+ 		surrounding_text = insert_text(keyboard->surrounding_text,
+ 					       keyboard->surrounding_cursor,
+ 					       keyboard->preedit_string);
+ 		free(keyboard->surrounding_text);
+ 		keyboard->surrounding_text = surrounding_text;
+ 		keyboard->surrounding_cursor += strlen(keyboard->preedit_string);
+-	} else {
+-		keyboard->surrounding_text = strdup(keyboard->preedit_string);
+-		keyboard->surrounding_cursor = strlen(keyboard->preedit_string);
+ 	}
+ 
+ 	free(keyboard->preedit_string);
+@@ -461,11 +773,6 @@ virtual_keyboard_send_preedit(struct virtual_keyboard *keyboard,
+ {
+ 	uint32_t index = strlen(keyboard->preedit_string);
+ 
+-	if (keyboard->preedit_style)
+-		zwp_input_method_context_v1_preedit_styling(keyboard->context,
+-							    0,
+-							    strlen(keyboard->preedit_string),
+-							    keyboard->preedit_style);
+ 	if (cursor > 0)
+ 		index = cursor;
+ 	zwp_input_method_context_v1_preedit_cursor(keyboard->context,
+@@ -487,12 +794,22 @@ prev_utf8_char(const char *s, const char *p)
+ }
+ 
+ static void
+-delete_before_cursor(struct virtual_keyboard *keyboard)
++delete_before_cursor(struct virtual_keyboard *keyboard, uint32_t time)
+ {
+ 	const char *start, *end;
++	size_t pos, len;
++	uint32_t serial;
+ 
+-	if (!keyboard->surrounding_text) {
+-		dbg("delete_before_cursor: No surrounding text available\n");
++	if (!keyboard->has_surrounding_text || !keyboard->surrounding_text) {
++		/* Clients that never report surrounding text still need a
++		 * working BackSpace: send the key event instead. */
++		serial = display_get_serial(keyboard->display);
++		zwp_input_method_context_v1_keysym(keyboard->context, serial,
++						   time, XKB_KEY_BackSpace,
++						   WL_KEYBOARD_KEY_STATE_PRESSED, 0);
++		zwp_input_method_context_v1_keysym(keyboard->context, serial,
++						   time, XKB_KEY_BackSpace,
++						   WL_KEYBOARD_KEY_STATE_RELEASED, 0);
+ 		return;
+ 	}
+ 
+@@ -506,17 +823,19 @@ delete_before_cursor(struct virtual_keyboard *keyboard)
+ 	end = keyboard->surrounding_text + keyboard->surrounding_cursor;
+ 
+ 	zwp_input_method_context_v1_delete_surrounding_text(keyboard->context,
+-							    start - keyboard->surrounding_text,
++							    start - keyboard->surrounding_text -
++							    keyboard->surrounding_cursor,
+ 							    end - start);
+ 	zwp_input_method_context_v1_commit_string(keyboard->context,
+ 						  keyboard->serial,
+ 						  "");
+ 
+-	/* Update surrounding text */
+-	keyboard->surrounding_cursor = start - keyboard->surrounding_text;
+-	keyboard->surrounding_text[keyboard->surrounding_cursor] = '\0';
+-	if (*end)
+-		memmove(keyboard->surrounding_text + keyboard->surrounding_cursor, end, strlen(end));
++	/* Update the local copy of the surrounding text. */
++	pos = start - keyboard->surrounding_text;
++	len = end - start;
++	memmove(keyboard->surrounding_text + pos, end,
++		strlen(end) + 1);
++	keyboard->surrounding_cursor -= len;
+ }
+ 
+ static char *
+@@ -534,6 +853,372 @@ append(char *s1, const char *s2)
+ 	return s;
+ }
+ 
++#ifdef HAVE_PINYIN
++static void
++utf16_to_utf8(const unsigned short *in, char *out, size_t max)
++{
++	size_t i, j = 0;
++
++	for (i = 0; in[i] && j + 4 < max; i++) {
++		unsigned short c = in[i];
++
++		if (c < 0x80) {
++			out[j++] = (char)c;
++		} else if (c < 0x800) {
++			out[j++] = 0xc0 | (c >> 6);
++			out[j++] = 0x80 | (c & 0x3f);
++		} else {
++			out[j++] = 0xe0 | (c >> 12);
++			out[j++] = 0x80 | ((c >> 6) & 0x3f);
++			out[j++] = 0x80 | (c & 0x3f);
++		}
++	}
++	out[j] = '\0';
++}
++
++static void
++pinyin_cache_candidates(struct virtual_keyboard *vk)
++{
++	size_t i;
++
++	for (i = 0; i < PINYIN_CAND_NUM; i++) {
++		if (i + vk->cand_offset < vk->cand_count &&
++		    im_get_candidate(i + vk->cand_offset,
++				     vk->cand_utf16[i], 64)) {
++			utf16_to_utf8(vk->cand_utf16[i],
++				      vk->cand_utf8[i],
++				      sizeof(vk->cand_utf8[i]));
++		} else {
++			vk->cand_utf8[i][0] = '\0';
++			vk->cand_utf16[i][0] = 0;
++		}
++	}
++}
++
++/* The engine is the decoder only: the raw letter buffer stays in the
++ * client. Re-search the whole prefix on every change; im_add_letter()
++ * rejects letters that only become valid in a later segmentation
++ * (e.g. "nih" fails, but "nihao" is ni + hao). */
++static void
++pinyin_search(struct virtual_keyboard *vk)
++{
++	size_t decoded;
++
++	vk->cand_count = im_search(vk->pinyin_buf, strlen(vk->pinyin_buf));
++	vk->cand_offset = 0;
++	free(vk->preedit_string);
++	vk->preedit_string = strdup(im_get_sps_str(&decoded));
++	pinyin_cache_candidates(vk);
++	virtual_keyboard_send_preedit(vk, -1);
++}
++
++static void
++pinyin_reset(struct virtual_keyboard *vk)
++{
++	vk->pinyin_buf[0] = '\0';
++	im_reset_search();
++	vk->cand_count = 0;
++	vk->cand_offset = 0;
++	vk->cand_drag = false;
++	vk->cand_moved = false;
++	vk->cand_press_idx = -1;
++	pinyin_cache_candidates(vk);
++	free(vk->preedit_string);
++	vk->preedit_string = strdup("");
++	/* Context may be absent during activation or teardown. */
++	if (vk->context)
++		virtual_keyboard_send_preedit(vk, -1);
++}
++
++static void
++pinyin_feed(struct virtual_keyboard *vk, const char *label)
++{
++	size_t len = strlen(vk->pinyin_buf);
++
++	if (label[0] < 'a' || label[0] > 'z' ||
++	    len + 2 > sizeof(vk->pinyin_buf))
++		return;
++
++	vk->pinyin_buf[len] = label[0];
++	vk->pinyin_buf[len + 1] = '\0';
++	pinyin_search(vk);
++}
++
++static void
++pinyin_backspace(struct virtual_keyboard *vk)
++{
++	size_t len = strlen(vk->pinyin_buf);
++
++	if (len == 0)
++		return;
++
++	vk->pinyin_buf[len - 1] = '\0';
++	if (len == 1)
++		pinyin_reset(vk);
++	else
++		pinyin_search(vk);
++}
++
++static void
++pinyin_commit_candidate(struct virtual_keyboard *vk, size_t index)
++{
++	if (index >= PINYIN_CAND_NUM ||
++	    vk->cand_offset + index >= vk->cand_count ||
++	    !vk->cand_utf8[index][0])
++		return;
++
++	free(vk->preedit_string);
++	vk->preedit_string = strdup(vk->cand_utf8[index]);
++	virtual_keyboard_commit_preedit(vk);
++	pinyin_reset(vk);
++}
++
++static void keyboard_schedule_redraw(struct virtual_keyboard *keyboard);
++
++static void
++pinyin_scroll(struct virtual_keyboard *vk, int dir)
++{
++	if (dir < 0) {
++		if (vk->cand_offset < PINYIN_CAND_NUM)
++			return;
++		vk->cand_offset -= PINYIN_CAND_NUM;
++	} else {
++		if (vk->cand_offset + PINYIN_CAND_NUM >= vk->cand_count)
++			return;
++		vk->cand_offset += PINYIN_CAND_NUM;
++	}
++
++	pinyin_cache_candidates(vk);
++	keyboard_schedule_redraw(vk);
++}
++
++#endif
++
++/* Perform a single BackSpace deletion. Used both by direct key presses
++ * and by the long-press repeat timer. */
++static void
++do_backspace(struct keyboard *keyboard, uint32_t time)
++{
++	struct virtual_keyboard *vk = keyboard->keyboard;
++
++#ifdef HAVE_PINYIN
++	if (vk->engine_ok && vk->chinese_mode &&
++	    keyboard->state == KEYBOARD_STATE_DEFAULT && vk->pinyin_buf[0]) {
++		pinyin_backspace(vk);
++		return;
++	}
++#endif
++	if (strlen(vk->preedit_string) == 0) {
++		delete_before_cursor(vk, time);
++	} else {
++		vk->preedit_string[strlen(vk->preedit_string) - 1] = '\0';
++		virtual_keyboard_send_preedit(vk, -1);
++	}
++}
++
++/* Long-press BackSpace repeat, driven by a toytoolkit timer so the
++ * repeat ticks run on the main event loop instead of a signal
++ * handler. */
++static struct toytimer repeat_timer;
++static struct keyboard *repeat_kbd;
++
++static void
++repeat_timer_cb(struct toytimer *tt)
++{
++	/* Focus can leave while the key is held: never repeat into a
++	 * dead input method context. */
++	if (!repeat_kbd || !repeat_kbd->keyboard->context)
++		return;
++
++	/* Timer ticks carry no event timestamp. */
++	do_backspace(repeat_kbd, 0);
++}
++
++static void
++start_repeat(struct keyboard *keyboard)
++{
++	struct itimerspec its = {};
++
++	repeat_kbd = keyboard;
++	its.it_value.tv_nsec = 500 * 1000 * 1000;   /* 500 ms delay */
++	its.it_interval.tv_nsec = 80 * 1000 * 1000; /* 80 ms repeat */
++	toytimer_arm(&repeat_timer, &its);
++}
++
++static void
++stop_repeat(void)
++{
++	toytimer_disarm(&repeat_timer);
++	repeat_kbd = NULL;
++}
++
++#ifdef HAVE_PINYIN
++/* Commit the raw letters when leaving Chinese mode or pressing Enter
++ * with a pending composition, so no typed text is silently lost. */
++static void
++pinyin_commit_raw(struct virtual_keyboard *vk)
++{
++	if (vk->pinyin_buf[0]) {
++		free(vk->preedit_string);
++		vk->preedit_string = strdup(vk->pinyin_buf);
++		virtual_keyboard_commit_preedit(vk);
++	}
++	pinyin_reset(vk);
++}
++
++static void
++pinyin_init(struct virtual_keyboard *vk)
++{
++	const char *dict = getenv("WESTON_PINYIN_DICT");
++	const char *user = getenv("WESTON_PINYIN_USERDICT");
++	char user_buf[256];
++
++	if (!dict || !dict[0])
++		dict = PINYIN_DICT_PATH;
++	if (!user || !user[0]) {
++		const char *runtime = getenv("XDG_RUNTIME_DIR");
++		if (runtime && runtime[0]) {
++			snprintf(user_buf, sizeof(user_buf),
++				 "%s/weston-keyboard-pinyin-user.dat", runtime);
++			user = user_buf;
++		} else {
++			user = "/dev/null";
++		}
++	}
++
++	vk->engine_ok = im_open_decoder(dict, user);
++	if (vk->engine_ok)
++		im_set_max_lens(32, 16);
++	else
++		fprintf(stderr,
++			"weston-keyboard: pinyin dict %s unusable, CN key disabled\n",
++			dict);
++}
++#endif
++
++static void
++keyboard_update_metrics(struct virtual_keyboard *keyboard)
++{
++	const struct layout *layout = get_current_layout(keyboard);
++	double pct = default_height_pct;
++	double row_height;
++	char *end;
++	const char *env;
++	int rows = layout->rows;
++	int bar = 0;
++
++#ifdef HAVE_PINYIN
++	/* The candidate strip is extra space above the keyboard: the
++	 * key grid keeps the exact geometry of the Latin layout and
++	 * the window only grows by one strip height when shown. */
++	bar = candidate_row(keyboard);
++#endif
++
++	if (keyboard->output_width <= 0 || keyboard->output_height <= 0) {
++		/* No output known yet; keep the legacy fixed size */
++		keyboard->key_width = 60;
++		keyboard->key_height = 50;
++		keyboard->window_width = layout->columns * 60;
++		keyboard->window_height = (rows + bar) * 50;
++		return;
++	}
++
++	env = getenv("WESTON_KEYBOARD_HEIGHT_PCT");
++	if (env && *env) {
++		double value = strtod(env, &end);
++
++		if (end != env && value >= 10.0 && value <= 100.0)
++			pct = value;
++	}
++
++	keyboard->key_width =
++		(double)keyboard->output_width / layout->columns;
++	row_height = keyboard->key_width * key_aspect;
++	if (row_height * rows >
++	    keyboard->output_height * pct / 100.0)
++		row_height =
++			keyboard->output_height * (pct / 100.0) / rows;
++	keyboard->key_height = row_height;
++	keyboard->window_width = keyboard->output_width;
++	keyboard->window_height = row_height * (rows + bar);
++
++	/* Absolute height override takes precedence, e.g. 200 for 200px;
++	 * it sizes the key grid, the strip still stacks on top. */
++	env = getenv("WESTON_KEYBOARD_HEIGHT");
++	if (env && *env) {
++		long value = strtol(env, &end, 10);
++
++		if (end != env && value > 0) {
++			keyboard->key_height =
++				(double)value / rows;
++			keyboard->window_height =
++				value + bar * keyboard->key_height;
++		}
++	}
++}
++
++static void
++keyboard_apply_metrics(struct virtual_keyboard *keyboard)
++{
++	int width, height;
++
++	keyboard_update_metrics(keyboard);
++
++	/* Metrics are applied when the keyboard is shown again */
++	if (keyboard->hidden)
++		return;
++
++	width = keyboard->window_width;
++	height = keyboard->window_height;
++
++	if (keyboard->requested_width == width &&
++	    keyboard->requested_height == height)
++		return;
++
++	keyboard->requested_width = width;
++	keyboard->requested_height = height;
++	window_schedule_resize(keyboard->keyboard->window, width, height);
++	widget_schedule_redraw(keyboard->keyboard->widget);
++}
++
++static void
++keyboard_schedule_redraw(struct virtual_keyboard *keyboard)
++{
++	if (keyboard->hidden)
++		return;
++
++	widget_schedule_redraw(keyboard->keyboard->widget);
++}
++
++/*
++ * Hide the keyboard by painting a fully transparent frame and
++ * dropping its input region, like the hide key of common docked soft
++ * keyboards.  The next input method activate event brings it back,
++ * and the compositor re-docks the panel when its surface is
++ * committed again.
++ */
++static void
++keyboard_set_hidden(struct virtual_keyboard *keyboard, bool hidden)
++{
++	struct wl_surface *surface;
++
++	if (keyboard->hidden == hidden)
++		return;
++
++	if (hidden && keyboard->context)
++		virtual_keyboard_commit_preedit(keyboard);
++
++	keyboard->hidden = hidden;
++
++	surface = window_get_wl_surface(keyboard->keyboard->window);
++	if (keyboard->empty_region)
++		wl_surface_set_input_region(surface,
++					    hidden ? keyboard->empty_region :
++						     NULL);
++
++	widget_schedule_redraw(keyboard->keyboard->widget);
++}
++
+ static void
+ keyboard_handle_key(struct keyboard *keyboard, uint32_t time, const struct key *key, struct input *input, enum wl_pointer_button_state state)
+ {
+@@ -554,29 +1239,116 @@ keyboard_handle_key(struct keyboard *keyboard, uint32_t time, const struct key *
+ 	xkb_mod_mask_t mod_mask = keyboard->state == KEYBOARD_STATE_DEFAULT ? 0 : keyboard->keyboard->keysym.shift_mask;
+ 	uint32_t key_state = (state == WL_POINTER_BUTTON_STATE_PRESSED) ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED;
+ 
++	/* On release, stop any long-press repeat timer. */
++	if (state == WL_POINTER_BUTTON_STATE_RELEASED)
++		stop_repeat();
++
+ 	switch (key->key_type) {
+ 		case keytype_default:
+ 			if (state != WL_POINTER_BUTTON_STATE_PRESSED)
+ 				break;
+ 
++#ifdef HAVE_PINYIN
++			if (keyboard->keyboard->engine_ok &&
++			    keyboard->keyboard->chinese_mode &&
++			    keyboard->state == KEYBOARD_STATE_DEFAULT &&
++			    get_current_layout(keyboard->keyboard) ==
++			    &normal_layout) {
++				/* Full-width punctuation in Chinese mode. */
++				const char *fw = fullwidth_symbol(key->label);
++
++				if (fw) {
++					/* Finish an active composition first, like the
++					 * lang key, so its letters are converted and
++					 * disarmed instead of being committed raw
++					 * next to the punctuation. */
++					if (keyboard->keyboard->pinyin_buf[0]) {
++						if (keyboard->keyboard->cand_count > 0)
++							pinyin_commit_candidate(
++								keyboard->keyboard, 0);
++						else
++							pinyin_commit_raw(
++								keyboard->keyboard);
++					}
++					keyboard->keyboard->preedit_string =
++						append(keyboard->keyboard->preedit_string, fw);
++					virtual_keyboard_commit_preedit(keyboard->keyboard);
++					break;
++				}
++				pinyin_feed(keyboard->keyboard, key->label);
++				break;
++			}
++#endif
++			/* Non-Chinese input is committed straight away so it
++			 * never shows a preedit underline and cannot be lost
++			 * when switching input modes. */
++#ifdef HAVE_PINYIN
++			if (get_current_layout(keyboard->keyboard) ==
++			    &normal_layout) {
++				const char *fw = NULL;
++
++				if (keyboard->state == KEYBOARD_STATE_SYMBOLS) {
++					/* Symbols page: the circle key
++					 * decides the output width. */
++					if (keyboard->keyboard->fullwidth_mode)
++						fw = fullwidth_symbol(label);
++				} else if (keyboard->keyboard->chinese_mode) {
++					/* Letters page in Chinese mode
++					 * defaults to full width. */
++					fw = fullwidth_symbol(label);
++				}
++				if (fw)
++					label = fw;
++			} else if (keyboard->keyboard->fullwidth_mode &&
++				   get_current_layout(keyboard->keyboard) ==
++				   &numeric_layout) {
++				/* Explicit full-width toggle on the numeric
++				 * page turns digits and symbols full-width. */
++				const char *fw = fullwidth_symbol(label);
++
++				if (fw)
++					label = fw;
++			}
++#endif
+ 			keyboard->keyboard->preedit_string =
+ 				append(keyboard->keyboard->preedit_string,
+ 				       label);
+-			virtual_keyboard_send_preedit(keyboard->keyboard, -1);
++			virtual_keyboard_commit_preedit(keyboard->keyboard);
++
++			/* One-shot shift, like common touch keyboards; a
++			 * locked shift stays uppercase. */
++			if (keyboard->state == KEYBOARD_STATE_UPPERCASE &&
++			    !keyboard->shift_locked)
++				keyboard->state = KEYBOARD_STATE_DEFAULT;
+ 			break;
+ 		case keytype_backspace:
+ 			if (state != WL_POINTER_BUTTON_STATE_PRESSED)
+ 				break;
+ 
+-			if (strlen(keyboard->keyboard->preedit_string) == 0) {
+-				delete_before_cursor(keyboard->keyboard);
+-			} else {
+-				keyboard->keyboard->preedit_string[strlen(keyboard->keyboard->preedit_string) - 1] = '\0';
+-				virtual_keyboard_send_preedit(keyboard->keyboard, -1);
+-			}
++#ifdef HAVE_PINYIN
++			if (keyboard->keyboard->engine_ok &&
++			    keyboard->keyboard->chinese_mode &&
++			    keyboard->state == KEYBOARD_STATE_DEFAULT &&
++			    keyboard->keyboard->pinyin_buf[0]) {
++				pinyin_backspace(keyboard->keyboard);
++			} else
++#endif
++				do_backspace(keyboard, time);
++
++			/* Start long-press repeat: first repeat after 500 ms,
++			 * then every 80 ms. */
++			start_repeat(keyboard);
+ 			break;
+ 		case keytype_enter:
+-			virtual_keyboard_commit_preedit(keyboard->keyboard);
++			if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
++#ifdef HAVE_PINYIN
++				if (keyboard->keyboard->engine_ok &&
++				    keyboard->keyboard->chinese_mode &&
++				    keyboard->state == KEYBOARD_STATE_DEFAULT)
++					pinyin_commit_raw(keyboard->keyboard);
++#endif
++				virtual_keyboard_commit_preedit(keyboard->keyboard);
++			}
+ 			zwp_input_method_context_v1_keysym(keyboard->keyboard->context,
+ 							   display_get_serial(keyboard->keyboard->display),
+ 							   time,
+@@ -585,28 +1357,121 @@ keyboard_handle_key(struct keyboard *keyboard, uint32_t time, const struct key *
+ 		case keytype_space:
+ 			if (state != WL_POINTER_BUTTON_STATE_PRESSED)
+ 				break;
++#ifdef HAVE_PINYIN
++			if (keyboard->keyboard->engine_ok &&
++			    keyboard->keyboard->chinese_mode &&
++			    keyboard->state == KEYBOARD_STATE_DEFAULT &&
++			    keyboard->keyboard->cand_count > 0) {
++				pinyin_commit_candidate(keyboard->keyboard, 0);
++				break;
++			}
++#endif
+ 			keyboard->keyboard->preedit_string =
+ 				append(keyboard->keyboard->preedit_string, " ");
+ 			virtual_keyboard_commit_preedit(keyboard->keyboard);
+ 			break;
+-		case keytype_switch:
++		case keytype_lang:
+ 			if (state != WL_POINTER_BUTTON_STATE_PRESSED)
+ 				break;
+-			switch(keyboard->state) {
+-			case KEYBOARD_STATE_DEFAULT:
+-				keyboard->state = KEYBOARD_STATE_UPPERCASE;
++#ifdef HAVE_PINYIN
++			if (!keyboard->keyboard->engine_ok)
+ 				break;
+-			case KEYBOARD_STATE_UPPERCASE:
++			if (keyboard->keyboard->chinese_mode) {
++				if (keyboard->keyboard->cand_count > 0)
++					pinyin_commit_candidate(keyboard->keyboard, 0);
++				else
++					pinyin_commit_raw(keyboard->keyboard);
++				keyboard->keyboard->chinese_mode = false;
++				keyboard->shift_locked = false;
++			} else {
++				keyboard->keyboard->chinese_mode = true;
++				keyboard->keyboard->symbols_suppress_cand = false;
+ 				keyboard->state = KEYBOARD_STATE_DEFAULT;
++				keyboard->shift_locked = false;
++			}
++			keyboard_apply_metrics(keyboard->keyboard);
++			keyboard_schedule_redraw(keyboard->keyboard);
++#endif
++			break;
++		case keytype_width:
++			if (state != WL_POINTER_BUTTON_STATE_PRESSED)
+ 				break;
+-			case KEYBOARD_STATE_SYMBOLS:
+-				keyboard->state = KEYBOARD_STATE_UPPERCASE;
++#ifdef HAVE_PINYIN
++			keyboard->keyboard->fullwidth_mode =
++				!keyboard->keyboard->fullwidth_mode;
++			keyboard_schedule_redraw(keyboard->keyboard);
++#endif
++			break;
++		case keytype_switch:
++			if (state != WL_POINTER_BUTTON_STATE_PRESSED)
++				break;
++#ifdef HAVE_PINYIN
++			/* In Chinese mode this key is the pinyin syllable
++			 * separator: it appends an apostrophe to the
++			 * composition so the engine re-splits the syllables
++			 * (xian -> xi'an disambiguates "xi'an"). */
++			if (keyboard->keyboard->chinese_mode &&
++			    keyboard->state == KEYBOARD_STATE_DEFAULT) {
++				struct virtual_keyboard *vk =
++					keyboard->keyboard;
++				size_t len = strlen(vk->pinyin_buf);
++
++				if (len > 0 &&
++				    len + 2 < sizeof(vk->pinyin_buf) &&
++				    vk->pinyin_buf[len - 1] >= 'a' &&
++				    vk->pinyin_buf[len - 1] <= 'z') {
++					vk->pinyin_buf[len] = '\'';
++					vk->pinyin_buf[len + 1] = '\0';
++					pinyin_search(vk);
++				}
+ 				break;
+ 			}
++			/* On the symbols page the key toggles full/half
++			 * width output; the "abc" key returns to letters. */
++			if (keyboard->state == KEYBOARD_STATE_SYMBOLS) {
++				keyboard->keyboard->fullwidth_mode =
++					!keyboard->keyboard->fullwidth_mode;
++				keyboard_schedule_redraw(keyboard->keyboard);
++				break;
++			}
++#endif
++			if (keyboard->shift_locked) {
++				/* Third tap releases the lock. */
++				keyboard->shift_locked = false;
++				keyboard->state = KEYBOARD_STATE_DEFAULT;
++			} else if (keyboard->state == KEYBOARD_STATE_DEFAULT) {
++				/* First tap arms one-shot uppercase. */
++				keyboard->state = KEYBOARD_STATE_UPPERCASE;
++			} else if (keyboard->state == KEYBOARD_STATE_UPPERCASE) {
++				/* Second tap locks uppercase. */
++				keyboard->shift_locked = true;
++			} else {
++				/* Symbols page: back to letters. */
++				keyboard->state = KEYBOARD_STATE_DEFAULT;
++			}
++#ifdef HAVE_PINYIN
++			/* Leaving the symbols page by any path must bring
++			 * the candidate strip back. */
++			if (keyboard->state == KEYBOARD_STATE_DEFAULT)
++				keyboard->keyboard->symbols_suppress_cand = false;
++#endif
+ 			break;
+ 		case keytype_symbols:
+ 			if (state != WL_POINTER_BUTTON_STATE_PRESSED)
+ 				break;
++#ifdef HAVE_PINYIN
++			if (keyboard->keyboard->chinese_mode) {
++				/* Commit pending candidate/pinyin, hide the
++				 * candidate area, but stay in Chinese mode so
++				 * pinyin continues after returning. */
++				if (keyboard->keyboard->cand_count > 0)
++					pinyin_commit_candidate(keyboard->keyboard,
++								0);
++				else
++					pinyin_commit_raw(keyboard->keyboard);
++				keyboard->keyboard->symbols_suppress_cand = true;
++			}
++#endif
+ 			switch(keyboard->state) {
+ 			case KEYBOARD_STATE_DEFAULT:
+ 				keyboard->state = KEYBOARD_STATE_SYMBOLS;
+@@ -618,47 +1483,21 @@ keyboard_handle_key(struct keyboard *keyboard, uint32_t time, const struct key *
+ 				keyboard->state = KEYBOARD_STATE_DEFAULT;
+ 				break;
+ 			}
++			/* Any layout change ends the caps lock. */
++			keyboard->shift_locked = false;
++#ifdef HAVE_PINYIN
++			/* When returning to the normal layout, show
++			 * candidates again. */
++			if (keyboard->state == KEYBOARD_STATE_DEFAULT)
++				keyboard->keyboard->symbols_suppress_cand = false;
++#endif
++			keyboard_apply_metrics(keyboard->keyboard);
++			keyboard_schedule_redraw(keyboard->keyboard);
+ 			break;
+-		case keytype_tab:
+-			virtual_keyboard_commit_preedit(keyboard->keyboard);
+-			zwp_input_method_context_v1_keysym(keyboard->keyboard->context,
+-							   display_get_serial(keyboard->keyboard->display),
+-							   time,
+-							   XKB_KEY_Tab, key_state, mod_mask);
+-			break;
+-		case keytype_arrow_up:
+-			virtual_keyboard_commit_preedit(keyboard->keyboard);
+-			zwp_input_method_context_v1_keysym(keyboard->keyboard->context,
+-							   display_get_serial(keyboard->keyboard->display),
+-							   time,
+-							   XKB_KEY_Up, key_state, mod_mask);
+-			break;
+-		case keytype_arrow_left:
+-			virtual_keyboard_commit_preedit(keyboard->keyboard);
+-			zwp_input_method_context_v1_keysym(keyboard->keyboard->context,
+-							   display_get_serial(keyboard->keyboard->display),
+-							   time,
+-							   XKB_KEY_Left, key_state, mod_mask);
+-			break;
+-		case keytype_arrow_right:
+-			virtual_keyboard_commit_preedit(keyboard->keyboard);
+-			zwp_input_method_context_v1_keysym(keyboard->keyboard->context,
+-							   display_get_serial(keyboard->keyboard->display),
+-							   time,
+-							   XKB_KEY_Right, key_state, mod_mask);
+-			break;
+-		case keytype_arrow_down:
+-			virtual_keyboard_commit_preedit(keyboard->keyboard);
+-			zwp_input_method_context_v1_keysym(keyboard->keyboard->context,
+-							   display_get_serial(keyboard->keyboard->display),
+-							   time,
+-							   XKB_KEY_Down, key_state, mod_mask);
+-			break;
+-		case keytype_style:
++		case keytype_hide:
+ 			if (state != WL_POINTER_BUTTON_STATE_PRESSED)
+ 				break;
+-			keyboard->keyboard->preedit_style = (keyboard->keyboard->preedit_style + 1) % 8; /* TODO */
+-			virtual_keyboard_send_preedit(keyboard->keyboard, -1);
++			keyboard_set_hidden(keyboard->keyboard, true);
+ 			break;
+ 	}
+ }
+@@ -672,9 +1511,11 @@ button_handler(struct widget *widget,
+ 	struct keyboard *keyboard = data;
+ 	struct rectangle allocation;
+ 	int32_t x, y;
+-	int row, col;
++	int row;
++	double col;
+ 	unsigned int i;
+ 	const struct layout *layout;
++	const struct key *pressed_key = NULL;
+ 
+ 	layout = get_current_layout(keyboard->keyboard);
+ 
+@@ -682,22 +1523,59 @@ button_handler(struct widget *widget,
+ 		return;
+ 	}
+ 
++	/* Any release ends the BackSpace auto-repeat, wherever the
++	 * pointer ends up. */
++	if (state == WL_POINTER_BUTTON_STATE_RELEASED)
++		stop_repeat();
++
+ 	input_get_position(input, &x, &y);
+ 
+ 	widget_get_allocation(keyboard->widget, &allocation);
+ 	x -= allocation.x;
+ 	y -= allocation.y;
+ 
+-	row = y / key_height;
+-	col = x / key_width + row * layout->columns;
++	row = y / keyboard->keyboard->key_height;
++#ifdef HAVE_PINYIN
++	if (candidate_row(keyboard->keyboard) && row == 0) {
++		double kw = keyboard->keyboard->key_width;
++
++		if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
++			if (x < kw)
++				pinyin_scroll(keyboard->keyboard, -1);
++			else if (x >= 9 * kw)
++				pinyin_scroll(keyboard->keyboard, 1);
++			else {
++				int idx = (x - kw) / (kw * 2.0);
++				if (idx >= 0 && idx < PINYIN_CAND_NUM)
++					pinyin_commit_candidate(keyboard->keyboard,
++								idx);
++			}
++		}
++		widget_schedule_redraw(widget);
++		return;
++	}
++	row -= candidate_row(keyboard->keyboard);
++#endif
++	if (x < 0 || y < 0 || row < 0 || (unsigned int)row >= layout->rows) {
++		if (state == WL_POINTER_BUTTON_STATE_RELEASED)
++			keyboard->pressed_key = NULL;
++		widget_schedule_redraw(widget);
++		return;
++	}
++	col = (double)x / keyboard->keyboard->key_width + row * layout->columns;
+ 	for (i = 0; i < layout->count; ++i) {
+ 		col -= layout->keys[i].width;
+ 		if (col < 0) {
++			pressed_key = &layout->keys[i];
+ 			keyboard_handle_key(keyboard, time, &layout->keys[i], input, state);
+ 			break;
+ 		}
+ 	}
+ 
++	keyboard->pressed_key =
++		state == WL_POINTER_BUTTON_STATE_PRESSED ?
++		pressed_key : NULL;
++
+ 	widget_schedule_redraw(widget);
+ }
+ 
+@@ -707,28 +1585,83 @@ touch_handler(struct input *input, uint32_t time,
+ {
+ 	struct keyboard *keyboard = data;
+ 	struct rectangle allocation;
+-	int row, col;
++	int row;
++	double col;
+ 	unsigned int i;
+ 	const struct layout *layout;
++	const struct key *pressed_key = NULL;
+ 
+ 	layout = get_current_layout(keyboard->keyboard);
+ 
++	/* Any release ends the BackSpace auto-repeat, wherever the
++	 * touch ends up. */
++	if (state == WL_POINTER_BUTTON_STATE_RELEASED)
++		stop_repeat();
++
+ 	widget_get_allocation(keyboard->widget, &allocation);
+ 
+ 	x -= allocation.x;
+ 	y -= allocation.y;
+ 
+-	row = (int)y / key_height;
+-	col = (int)x / key_width + row * layout->columns;
++	row = y / keyboard->keyboard->key_height;
++#ifdef HAVE_PINYIN
++	if (!candidate_row(keyboard->keyboard) || row != 0)
++		keyboard->keyboard->cand_drag = false;
++	else {
++		double kw = keyboard->keyboard->key_width;
++
++		if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
++			keyboard->keyboard->cand_drag = true;
++			keyboard->keyboard->cand_moved = false;
++			keyboard->keyboard->cand_press_idx = -1;
++			keyboard->keyboard->cand_drag_x = x;
++			if (x < kw) {
++				pinyin_scroll(keyboard->keyboard, -1);
++				keyboard->keyboard->cand_drag = false;
++			} else if (x >= 9 * kw) {
++				pinyin_scroll(keyboard->keyboard, 1);
++				keyboard->keyboard->cand_drag = false;
++			} else {
++				int idx = (x - kw) / (kw * 2.0);
++				if (idx >= 0 && idx < PINYIN_CAND_NUM)
++					keyboard->keyboard->cand_press_idx = idx;
++			}
++		} else {
++			if (keyboard->keyboard->cand_drag &&
++			    !keyboard->keyboard->cand_moved &&
++			    keyboard->keyboard->cand_press_idx >= 0)
++				pinyin_commit_candidate(keyboard->keyboard,
++							keyboard->keyboard->cand_press_idx);
++			keyboard->keyboard->cand_drag = false;
++			keyboard->keyboard->cand_press_idx = -1;
++			keyboard->pressed_key = NULL;
++		}
++		widget_schedule_redraw(keyboard->widget);
++		return;
++	}
++	row -= candidate_row(keyboard->keyboard);
++#endif
++	if (x < 0 || y < 0 || row < 0 || (unsigned int)row >= layout->rows) {
++		if (state == WL_POINTER_BUTTON_STATE_RELEASED)
++			keyboard->pressed_key = NULL;
++		widget_schedule_redraw(keyboard->widget);
++		return;
++	}
++	col = (double)x / keyboard->keyboard->key_width + row * layout->columns;
+ 	for (i = 0; i < layout->count; ++i) {
+ 		col -= layout->keys[i].width;
+ 		if (col < 0) {
++			pressed_key = &layout->keys[i];
+ 			keyboard_handle_key(keyboard, time,
+ 					    &layout->keys[i], input, state);
+ 			break;
+ 		}
+ 	}
+ 
++	keyboard->pressed_key =
++		state == WL_POINTER_BUTTON_STATE_PRESSED ?
++		pressed_key : NULL;
++
+ 	widget_schedule_redraw(keyboard->widget);
+ }
+ 
+@@ -754,6 +1687,31 @@ touch_up_handler(struct widget *widget, struct input *input,
+ 		WL_POINTER_BUTTON_STATE_RELEASED, data);
+ }
+ 
++#ifdef HAVE_PINYIN
++static void
++touch_motion_handler(struct widget *widget, struct input *input,
++		     uint32_t time, int32_t id, float x, float y, void *data)
++{
++	struct keyboard *keyboard = data;
++	struct virtual_keyboard *vk = keyboard->keyboard;
++	float dx;
++
++	if (!vk->cand_drag)
++		return;
++
++	dx = x - vk->cand_drag_x;
++	if (dx <= -vk->key_width * 2.0) {
++		pinyin_scroll(vk, 1);
++		vk->cand_drag_x = x;
++		vk->cand_moved = true;
++	} else if (dx >= vk->key_width * 2.0) {
++		pinyin_scroll(vk, -1);
++		vk->cand_drag_x = x;
++		vk->cand_moved = true;
++	}
++}
++#endif
++
+ static void
+ handle_surrounding_text(void *data,
+ 			struct zwp_input_method_context_v1 *context,
+@@ -765,6 +1723,7 @@ handle_surrounding_text(void *data,
+ 
+ 	free(keyboard->surrounding_text);
+ 	keyboard->surrounding_text = strdup(text);
++	keyboard->has_surrounding_text = true;
+ 
+ 	keyboard->surrounding_cursor = cursor;
+ }
+@@ -781,6 +1740,10 @@ handle_reset(void *data,
+ 		free(keyboard->preedit_string);
+ 		keyboard->preedit_string = strdup("");
+ 	}
++
++#ifdef HAVE_PINYIN
++	pinyin_reset(keyboard);
++#endif
+ }
+ 
+ static void
+@@ -790,6 +1753,20 @@ handle_content_type(void *data,
+ 		    uint32_t purpose)
+ {
+ 	struct virtual_keyboard *keyboard = data;
++#ifdef HAVE_PINYIN
++	/* A purpose switch to a non-letter layout mid-composition would
++	 * strand the armed letters: flush them first, like the lang
++	 * key, so they are converted and disarmed. */
++	if (keyboard->pinyin_buf[0] &&
++	    get_current_layout(keyboard) == &normal_layout &&
++	    (purpose == ZWP_TEXT_INPUT_V1_CONTENT_PURPOSE_DIGITS ||
++	     purpose == ZWP_TEXT_INPUT_V1_CONTENT_PURPOSE_NUMBER)) {
++		if (keyboard->cand_count > 0)
++			pinyin_commit_candidate(keyboard, 0);
++		else
++			pinyin_commit_raw(keyboard);
++	}
++#endif
+ 
+ 	keyboard->content_hint = hint;
+ 	keyboard->content_purpose = purpose;
+@@ -819,14 +1796,12 @@ handle_commit_state(void *data,
+ 
+ 	keyboard->serial = serial;
+ 
+-	layout = get_current_layout(keyboard);
+-
+ 	if (keyboard->surrounding_text)
+ 		dbg("Surrounding text updated: %s\n", keyboard->surrounding_text);
+ 
+-	window_schedule_resize(keyboard->keyboard->window,
+-			       layout->columns * key_width,
+-			       layout->rows * key_height);
++	keyboard_apply_metrics(keyboard);
++
++	layout = get_current_layout(keyboard);
+ 
+ 	zwp_input_method_context_v1_language(context,
+ 					     keyboard->serial,
+@@ -835,7 +1810,7 @@ handle_commit_state(void *data,
+ 						   keyboard->serial,
+ 						   layout->text_direction);
+ 
+-	widget_schedule_redraw(keyboard->keyboard->widget);
++	keyboard_schedule_redraw(keyboard);
+ }
+ 
+ static void
+@@ -873,6 +1848,18 @@ input_method_activate(void *data,
+ 	const struct layout *layout;
+ 
+ 	keyboard->keyboard->state = KEYBOARD_STATE_DEFAULT;
++	keyboard->keyboard->shift_locked = false;
++#ifdef HAVE_PINYIN
++	keyboard->fullwidth_mode = false;
++#endif
++#ifdef HAVE_PINYIN
++	/* The forced state reset leaves the symbols page, so the
++	 * candidate strip must come back too. */
++	keyboard->symbols_suppress_cand = false;
++#endif
++
++	/* Tapping an editable field brings the keyboard back */
++	keyboard_set_hidden(keyboard, false);
+ 
+ 	if (keyboard->context)
+ 		zwp_input_method_context_v1_destroy(keyboard->context);
+@@ -887,6 +1874,7 @@ input_method_activate(void *data,
+ 	keyboard->preferred_language = NULL;
+ 	free(keyboard->surrounding_text);
+ 	keyboard->surrounding_text = NULL;
++	keyboard->has_surrounding_text = false;
+ 
+ 	keyboard->serial = 0;
+ 
+@@ -895,6 +1883,12 @@ input_method_activate(void *data,
+ 						 &input_method_context_listener,
+ 						 keyboard);
+ 
++#ifdef HAVE_PINYIN
++	/* Reset only after the new context is installed: pinyin_reset()
++	 * sends an empty preedit through keyboard->context. */
++	pinyin_reset(keyboard);
++#endif
++
+ 	wl_array_init(&modifiers_map);
+ 	keysym_modifiers_add(&modifiers_map, "Shift");
+ 	keysym_modifiers_add(&modifiers_map, "Control");
+@@ -905,9 +1899,7 @@ input_method_activate(void *data,
+ 
+ 	layout = get_current_layout(keyboard);
+ 
+-	window_schedule_resize(keyboard->keyboard->window,
+-			       layout->columns * key_width,
+-			       layout->rows * key_height);
++	keyboard_apply_metrics(keyboard);
+ 
+ 	zwp_input_method_context_v1_language(context,
+ 					     keyboard->serial,
+@@ -929,6 +1921,13 @@ input_method_deactivate(void *data,
+ 	if (!keyboard->context)
+ 		return;
+ 
++	/* A held BackSpace must not keep repeating into a context that
++	 * is about to be destroyed. */
++	stop_repeat();
++
++	/* Preserve any pending preedit before the context goes away */
++	virtual_keyboard_commit_preedit(keyboard);
++
+ 	zwp_input_method_context_v1_destroy(keyboard->context);
+ 	keyboard->context = NULL;
+ }
+@@ -978,8 +1977,24 @@ set_overlay(struct output *output, struct virtual_keyboard *virtual_keyboard)
+ static void
+ display_output_handler(struct output *output, void *data) {
+ 	struct virtual_keyboard *keyboard = data;
++	struct rectangle allocation;
+ 	const char *type = getenv("WESTON_KEYBOARD_SURFACE_TYPE");
+ 
++	output_get_allocation(output, &allocation);
++
++	/* Follow the output the input panel is pinned to */
++	if (!keyboard->output)
++		keyboard->output = output;
++
++	if (keyboard->output == output &&
++	    allocation.width > 0 && allocation.height > 0 &&
++	    (keyboard->output_width != allocation.width ||
++	     keyboard->output_height != allocation.height)) {
++		keyboard->output_width = allocation.width;
++		keyboard->output_height = allocation.height;
++		keyboard_apply_metrics(keyboard);
++	}
++
+ 	if (type && strcasecmp("overlay", type) == 0) {
+ 		if (!keyboard->overlay)
+ 			set_overlay(output, keyboard);
+@@ -993,9 +2008,13 @@ static void
+ keyboard_create(struct virtual_keyboard *virtual_keyboard)
+ {
+ 	struct keyboard *keyboard;
+-	const struct layout *layout;
++	const char *theme_env;
+ 
+-	layout = get_current_layout(virtual_keyboard);
++	theme_env = getenv("WESTON_KEYBOARD_THEME");
++	if (theme_env && strcmp(theme_env, "light") == 0)
++		keyboard_theme = &theme_light;
++	else
++		keyboard_theme = &theme_dark;
+ 
+ 	keyboard = xzalloc(sizeof *keyboard);
+ 	keyboard->keyboard = virtual_keyboard;
+@@ -1006,6 +2025,10 @@ keyboard_create(struct virtual_keyboard *virtual_keyboard)
+ 		zwp_input_panel_v1_get_input_panel_surface(virtual_keyboard->input_panel,
+ 							   window_get_wl_surface(keyboard->window));
+ 	virtual_keyboard->keyboard = keyboard;
++	virtual_keyboard->empty_region =
++		wl_compositor_create_region(display_get_compositor(virtual_keyboard->display));
++	if (virtual_keyboard->empty_region)
++		wl_region_add(virtual_keyboard->empty_region, 0, 0, 0, 0);
+ 
+ 	window_set_title(keyboard->window, "Virtual keyboard");
+ 	window_set_appid(keyboard->window,
+@@ -1017,10 +2040,18 @@ keyboard_create(struct virtual_keyboard *virtual_keyboard)
+ 	widget_set_button_handler(keyboard->widget, button_handler);
+ 	widget_set_touch_down_handler(keyboard->widget, touch_down_handler);
+ 	widget_set_touch_up_handler(keyboard->widget, touch_up_handler);
++#ifdef HAVE_PINYIN
++	widget_set_touch_motion_handler(keyboard->widget, touch_motion_handler);
++#endif
+ 
+-	window_schedule_resize(keyboard->window,
+-			       layout->columns * key_width,
+-			       layout->rows * key_height);
++	toytimer_init(&repeat_timer, CLOCK_MONOTONIC,
++		      virtual_keyboard->display, repeat_timer_cb);
++
++#ifdef HAVE_PINYIN
++	pinyin_init(virtual_keyboard);
++#endif
++
++	keyboard_apply_metrics(virtual_keyboard);
+ 
+ 	display_set_output_configure_handler(virtual_keyboard->display,
+ 					     display_output_handler);
+@@ -1029,6 +2060,11 @@ keyboard_create(struct virtual_keyboard *virtual_keyboard)
+ static void
+ keyboard_destroy(struct virtual_keyboard *virtual_keyboard)
+ {
++	stop_repeat();
++	toytimer_fini(&repeat_timer);
++#ifdef HAVE_PINYIN
++	im_close_decoder();
++#endif
+ 	if (virtual_keyboard->ips)
+ 		zwp_input_panel_surface_v1_destroy(virtual_keyboard->ips);
+ 
+@@ -1038,6 +2074,9 @@ keyboard_destroy(struct virtual_keyboard *virtual_keyboard)
+ 	if (virtual_keyboard->input_method)
+ 		zwp_input_method_v1_destroy(virtual_keyboard->input_method);
+ 
++	if (virtual_keyboard->empty_region)
++		wl_region_destroy(virtual_keyboard->empty_region);
++
+ 	widget_destroy(virtual_keyboard->keyboard->widget);
+ 	window_destroy(virtual_keyboard->keyboard->window);
+ 	free(virtual_keyboard->keyboard);
+diff --git a/clients/meson.build b/clients/meson.build
+index bbf112982..c9f5bcab6 100644
+--- a/clients/meson.build
++++ b/clients/meson.build
+@@ -486,6 +486,13 @@ if get_option('demo-clients')
+ endif
+ 
+ if get_option('shell-desktop')
++	dep_pinyin = []
++	pinyin_args = []
++	if get_option('keyboard-pinyin')
++		dep_pinyin = dependency('pinyinime')
++		pinyin_args = ['-DHAVE_PINYIN']
++	endif
++
+ 	exe_keyboard = executable(
+ 		'weston-keyboard',
+ 		'keyboard.c',
+@@ -494,7 +501,8 @@ if get_option('shell-desktop')
+ 		input_method_unstable_v1_client_protocol_h,
+ 		input_method_unstable_v1_protocol_c,
+ 		include_directories: common_inc,
+-		dependencies: dep_toytoolkit,
++		dependencies: [dep_toytoolkit, dep_pinyin],
++		c_args: pinyin_args,
+ 		install_dir: get_option('libexecdir'),
+ 		install: true
+ 	)
+diff --git a/meson_options.txt b/meson_options.txt
+index 0b57d2f25..a0cf5ba4b 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -235,3 +235,9 @@ option(
+ 	value: false,
+ 	description: 'Allow desktop surface flags/attrs/requests control via xdg app_id.'
+ )
++option(
++	'keyboard-pinyin',
++	type: 'boolean',
++	value: false,
++	description: 'Enable the pinyin engine for weston-keyboard.'
++)

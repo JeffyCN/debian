@@ -1,0 +1,106 @@
+From 4ef629c3f1936b28efc065a0312aa585d1316c40 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Thu, 8 Aug 2024 08:54:43 +0800
+Subject: [PATCH] desktop-shell: Support disabling keyboard via environment
+ variable
+
+Add support for disabling keyboard input by setting WESTON_NO_KEYBOARD=1
+environment variable, useful for kiosk and touch-only applications.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ desktop-shell/shell.c       | 16 +++++++++++-----
+ libweston/libinput-device.c | 16 +++++++++++-----
+ libweston/libinput-seat.c   |  8 ++++++--
+ 3 files changed, 28 insertions(+), 12 deletions(-)
+
+diff --git a/desktop-shell/shell.c b/desktop-shell/shell.c
+index 06decb3a1..2b8155caa 100644
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -4672,8 +4672,11 @@ shell_destroy(struct wl_listener *listener, void *data)
+ 	wl_list_remove(&shell->sleep_listener.link);
+ 	wl_list_remove(&shell->transform_listener.link);
+ 
+-	text_backend_destroy(shell->text_backend);
+-	input_panel_destroy(shell);
++	/* Skip keyboard-related cleanup if keyboard is disabled */
++	if (shell->text_backend) {
++		text_backend_destroy(shell->text_backend);
++		input_panel_destroy(shell);
++	}
+ 
+ 	wl_list_remove(&shell->kill_focus_listener.link);
+ 
+@@ -4901,10 +4904,13 @@ wet_shell_init(struct weston_compositor *ec,
+ 	weston_layer_init(&shell->minimized_layer, ec);
+ 	weston_layer_init(&shell->workspace.layer, ec);
+ 
+-	if (input_panel_setup(shell) < 0)
+-		return -1;
++	/* Skip keyboard initialization if WESTON_NO_KEYBOARD is set */
++	if (!getenv("WESTON_NO_KEYBOARD")) {
++		if (input_panel_setup(shell) < 0)
++			return -1;
+ 
+-	shell->text_backend = text_backend_init(ec);
++		shell->text_backend = text_backend_init(ec);
++	}
+ 
+ 	if (!shell_configuration(shell))
+ 		return -1;
+diff --git a/libweston/libinput-device.c b/libweston/libinput-device.c
+index 3bda29f8f..5ad2ea5b6 100644
+--- a/libweston/libinput-device.c
++++ b/libweston/libinput-device.c
+@@ -1115,12 +1115,18 @@ evdev_device_create(struct libinput_device *libinput_device,
+ 
+ 	if (libinput_device_has_capability(libinput_device,
+ 					   LIBINPUT_DEVICE_CAP_KEYBOARD)) {
+-		if (weston_seat_init_keyboard(seat, NULL) < 0) {
+-			free(device);
+-			return NULL;
++		/* Skip only keyboard capability if WESTON_NO_KEYBOARD is set,
++		 * preserving pointer/touch/tablet on combo HID devices. */
++		if (getenv("WESTON_NO_KEYBOARD")) {
++			weston_log("Keyboard capability ignored (disabled)\n");
++		} else {
++			if (weston_seat_init_keyboard(seat, NULL) < 0) {
++				free(device);
++				return NULL;
++			}
++
++			device->seat_caps |= EVDEV_SEAT_KEYBOARD;
+ 		}
+-
+-		device->seat_caps |= EVDEV_SEAT_KEYBOARD;
+ 	}
+ 
+ 	if (libinput_device_has_capability(libinput_device,
+diff --git a/libweston/libinput-seat.c b/libweston/libinput-seat.c
+index 5038aa95f..1b86682fe 100644
+--- a/libweston/libinput-seat.c
++++ b/libweston/libinput-seat.c
+@@ -112,7 +112,9 @@ device_added(struct udev_input *input, struct libinput_device *libinput_device)
+ 	device = evdev_device_create(libinput_device, seat);
+ 	if (device == NULL) {
+ 		weston_log("Failed to create a device\n");
+-		return 1;
++
++		/* Return success to avoid aborting device enumeration */
++		return 0;
+ 	}
+ 
+ 	if (input->configure_device != NULL)
+@@ -163,7 +165,9 @@ device_removed(struct udev_input *input, struct libinput_device *libinput_device
+ 	device = libinput_device_get_user_data(libinput_device);
+ 	if (!device) {
+ 		weston_log("Failed to retrieve device\n");
+-		return 1;
++
++		/* Return success for non-existent device */
++		return 0;
+ 	}
+ 
+ 	evdev_device_destroy(device);

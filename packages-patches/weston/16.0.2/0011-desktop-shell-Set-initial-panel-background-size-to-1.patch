@@ -1,0 +1,44 @@
+From 99d9b683929637c8697c164e7c55dce712f2b82e Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Sun, 4 Feb 2024 15:18:21 +0800
+Subject: [PATCH] desktop-shell: Set initial panel/background size to 1x1 as
+ minimum
+
+Set initial size to 1x1 to prevent first configured size from becoming
+permanent minimum, allowing panel and background windows to resize freely.
+
+See:
+https://gitlab.freedesktop.org/wayland/weston/-/issues/782
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ clients/desktop-shell.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/clients/desktop-shell.c b/clients/desktop-shell.c
+index 0722e954c..f721dda9e 100644
+--- a/clients/desktop-shell.c
++++ b/clients/desktop-shell.c
+@@ -673,6 +673,10 @@ panel_create(struct desktop *desktop, struct output *output)
+ 	panel->owner = output;
+ 	panel->base.configure = panel_configure;
+ 	panel->window = window_create_custom(desktop->display);
++
++	/* Set the initial size to 1x1 as the minimum size */
++	window_schedule_resize(panel->window, 1, 1);
++
+ 	panel->widget = window_add_widget(panel->window, panel);
+ 	wl_list_init(&panel->launcher_list);
+ 
+@@ -1235,6 +1239,10 @@ background_create(struct desktop *desktop, struct output *output)
+ 	background->owner = output;
+ 	background->base.configure = background_configure;
+ 	background->window = window_create_custom(desktop->display);
++
++	/* Set the initial size to 1x1 as the minimum size */
++	window_schedule_resize(background->window, 1, 1);
++
+ 	background->widget = window_add_widget(background->window, background);
+ 	window_set_user_data(background->window, background);
+ 	widget_set_redraw_handler(background->widget, background_draw);

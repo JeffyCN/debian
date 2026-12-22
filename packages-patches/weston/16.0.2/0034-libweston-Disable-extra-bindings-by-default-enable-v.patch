@@ -1,0 +1,62 @@
+From 1c2063bc92bf17a0b4260cdbd45630867794420a Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Mon, 3 Mar 2025 12:20:21 +0800
+Subject: [PATCH] libweston: Disable extra bindings by default, enable via env
+
+Disable modifier, key, and debug bindings by default to reduce overhead.
+Set WESTON_MOD_BINDING, WESTON_KEY_BINDING, or WESTON_DEBUG_BINDING
+environment variables to enable specific binding types.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/bindings.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/libweston/bindings.c b/libweston/bindings.c
+index c5c51be55..5d331d2a0 100644
+--- a/libweston/bindings.c
++++ b/libweston/bindings.c
+@@ -75,6 +75,9 @@ weston_compositor_add_key_binding(struct weston_compositor *compositor,
+ {
+ 	struct weston_binding *binding;
+ 
++	if (!getenv("WESTON_KEY_BINDING"))
++		return NULL;
++
+ 	binding = weston_compositor_add_binding(compositor, key, 0, 0,
+ 						modifier, handler, data);
+ 	if (binding == NULL)
+@@ -93,6 +96,9 @@ weston_compositor_add_modifier_binding(struct weston_compositor *compositor,
+ {
+ 	struct weston_binding *binding;
+ 
++	if (!getenv("WESTON_MOD_BINDING"))
++		return NULL;
++
+ 	binding = weston_compositor_add_binding(compositor, 0, 0, 0,
+ 						modifier, handler, data);
+ 	if (binding == NULL)
+@@ -186,8 +192,13 @@ weston_compositor_add_debug_binding(struct weston_compositor *compositor,
+ {
+ 	struct weston_binding *binding;
+ 
++	if (!getenv("WESTON_DEBUG_BINDING"))
++		return NULL;
++
+ 	binding = weston_compositor_add_binding(compositor, key, 0, 0, 0,
+ 						handler, data);
++	if (binding == NULL)
++		return NULL;
+ 
+ 	wl_list_insert(compositor->debug_binding_list.prev, &binding->link);
+ 
+@@ -197,6 +208,8 @@ weston_compositor_add_debug_binding(struct weston_compositor *compositor,
+ WL_EXPORT void
+ weston_binding_destroy(struct weston_binding *binding)
+ {
++	if (!binding)
++		return;
+ 	wl_list_remove(&binding->link);
+ 	free(binding);
+ }

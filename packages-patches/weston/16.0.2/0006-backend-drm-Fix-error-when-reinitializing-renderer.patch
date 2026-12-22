@@ -1,0 +1,103 @@
+From f7a41fc15a7aa2acbed960d1bda58b8956a0854a Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 3 Apr 2026 18:01:12 +0800
+Subject: [PATCH] backend-drm: Fix error when reinitializing renderer
+
+Reset the plane state before destroying renderer buffers.
+
+This reverts part of commit 853aa1c5 ("backend-drm: destroy_sprites()
+after outputs").
+
+Also guard the dmabuf destroy path and the Vulkan format picker
+against missing buffers and formats.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/backend-drm/drm-gbm.c | 28 +++++++++++++++++++---------
+ libweston/backend-drm/drm.c     |  8 ++++++--
+ 2 files changed, 25 insertions(+), 11 deletions(-)
+
+diff --git a/libweston/backend-drm/drm-gbm.c b/libweston/backend-drm/drm-gbm.c
+index bb5caafbc..7d0034b72 100644
+--- a/libweston/backend-drm/drm-gbm.c
++++ b/libweston/backend-drm/drm-gbm.c
+@@ -612,9 +612,11 @@ drm_gbm_dmabuf_destroy(struct linux_dmabuf_memory *dmabuf)
+ 
+ 	drm_gbm_dmabuf = container_of(dmabuf, struct drm_gbm_dmabuf, base);
+ 	bo = drm_gbm_dmabuf->bo;
+-	assert(bo);
+-
+-	gbm_bo_destroy(bo);
++	/* assert is compiled out in release builds: skip the destroy
++	 * instead of calling gbm_bo_destroy(NULL), but still release
++	 * everything else. */
++	if (bo)
++		gbm_bo_destroy(bo);
+ 
+ 	attributes = dmabuf->attributes;
+ 	for (int i = 0; i < attributes->n_planes; ++i)
+@@ -694,13 +696,13 @@ drm_output_pick_format_vulkan(struct drm_output *output)
+ 	 * yet supported by vulkan-renderer. */
+ 	assert(output->base.eotf_mode == WESTON_EOTF_MODE_SDR);
+ 
+-	if (!b->format->vulkan_format) {
++	if (!b->format || !b->format->vulkan_format) {
+ 		weston_log("Error: failed to pick format for output '%s', format %s unsupported by vulkan-renderer.\n",
+-			   output->base.name, b->format->drm_format_name);
++			   output->base.name,
++			   b->format ? b->format->drm_format_name : "none");
+ 		return false;
+ 	}
+ 
+-	assert(b->format);
+ 	output->format = b->format;
+ 
+ 	if (output->has_underlay && (output->format->bits.a == 0)) {
+@@ -755,8 +757,12 @@ drm_output_fini_egl(struct drm_output *output)
+ 	const struct weston_renderer *renderer = b->compositor->renderer;
+ 
+ 	/* Destroying the GBM surface will destroy all our GBM buffers,
+-	 * regardless of refcount. */
+-	weston_assert_ptr_null(b->compositor, output->scanout_handle);
++	 * regardless of refcount. Ensure we destroy them here. */
++	if (!b->compositor->shutting_down && output->scanout_handle &&
++	    output->scanout_handle->plane->state_cur->fb &&
++	    output->scanout_handle->plane->state_cur->fb->type == BUFFER_GBM_SURFACE) {
++		drm_plane_reset_state(output->scanout_handle->plane);
++	}
+ 
+ 	renderer->gl->output_destroy(&output->base);
+ 	gbm_surface_destroy(output->gbm_surface);
+@@ -770,7 +776,11 @@ drm_output_fini_vulkan(struct drm_output *output)
+ 	struct drm_backend *b = output->backend;
+ 	const struct weston_renderer *renderer = b->compositor->renderer;
+ 
+-	weston_assert_ptr_null(b->compositor, output->scanout_handle);
++	if (!b->compositor->shutting_down && output->scanout_handle &&
++	    output->scanout_handle->plane->state_cur->fb &&
++	    output->scanout_handle->plane->state_cur->fb->type == BUFFER_DMABUF_BACKEND) {
++		drm_plane_reset_state(output->scanout_handle->plane);
++	}
+ 
+ 	for (unsigned int i = 0; i < ARRAY_LENGTH(output->renderbuffer); i++)
+ 		renderer->destroy_renderbuffer(output->renderbuffer[i]);
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index faf7713fd..7e228e5d7 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -2018,8 +2018,12 @@ drm_output_fini_pixman(struct drm_output *output)
+ 	unsigned int i;
+ 
+ 	/* Destroying the Pixman surface will destroy all our buffers,
+-	 * regardless of refcount. */
+-	weston_assert_ptr_null(b->compositor, output->scanout_handle);
++	 * regardless of refcount. Ensure we destroy them here. */
++	if (!b->compositor->shutting_down && output->scanout_handle &&
++	    output->scanout_handle->plane->state_cur->fb &&
++	    output->scanout_handle->plane->state_cur->fb->type == BUFFER_PIXMAN_DUMB) {
++		drm_plane_reset_state(output->scanout_handle->plane);
++	}
+ 
+ 	for (i = 0; i < ARRAY_LENGTH(output->dumb); i++) {
+ 		renderer->destroy_renderbuffer(output->renderbuffer[i]);

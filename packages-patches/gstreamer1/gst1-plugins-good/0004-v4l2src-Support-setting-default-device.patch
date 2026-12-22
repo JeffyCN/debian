@@ -1,0 +1,38 @@
+From ca39ff492519def7f8e3df671eb821c6d6d3954c Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 22:16:24 +0800
+Subject: [PATCH] v4l2src: Support setting default device
+
+Use env "GST_V4L2SRC_DEFAULT_DEVICE" to specify default device, falling
+back to /dev/video0 when unset or empty.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ sys/v4l2/gstv4l2src.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/sys/v4l2/gstv4l2src.c b/sys/v4l2/gstv4l2src.c
+index 800708c..b5b28d0 100644
+--- a/sys/v4l2/gstv4l2src.c
++++ b/sys/v4l2/gstv4l2src.c
+@@ -66,7 +66,7 @@
+ GST_DEBUG_CATEGORY (v4l2src_debug);
+ #define GST_CAT_DEFAULT v4l2src_debug
+ 
+-#define DEFAULT_PROP_DEVICE   "/dev/video0"
++static const gchar *DEFAULT_PROP_DEVICE = NULL;
+ 
+ enum
+ {
+@@ -148,6 +148,10 @@ gst_v4l2src_class_init (GstV4l2SrcClass * klass)
+   GstBaseSrcClass *basesrc_class;
+   GstPushSrcClass *pushsrc_class;
+ 
++  DEFAULT_PROP_DEVICE = g_getenv ("GST_V4L2SRC_DEFAULT_DEVICE");
++  if (!DEFAULT_PROP_DEVICE || !DEFAULT_PROP_DEVICE[0])
++    DEFAULT_PROP_DEVICE = "/dev/video0";
++
+   gobject_class = G_OBJECT_CLASS (klass);
+   element_class = GST_ELEMENT_CLASS (klass);
+   basesrc_class = GST_BASE_SRC_CLASS (klass);

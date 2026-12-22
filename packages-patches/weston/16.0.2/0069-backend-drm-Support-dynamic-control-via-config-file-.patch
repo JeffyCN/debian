@@ -1,0 +1,1364 @@
+From b6e050cc39b2cbd244d437f39d5d375455762a2d Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Thu, 1 Feb 2024 11:31:08 +0800
+Subject: [PATCH] backend-drm: Support dynamic control via config file
+ (outputs, compositor, calibration)
+
+Set output, compositor, and touch calibration configurations dynamically
+through a config file, by default /tmp/.weston_drm.conf (overridable via
+WESTON_DRM_CONFIG):
+- output:<name>:freeze|rotate90|rect=<...>
+- compositor:state:sleep|block|freeze|off|on, hotplug, cursor, output
+- calibration:<device>:<matrix|restore|clear>
+
+Arms DRM_MODE_ATOMIC_ALLOW_MODESET for commits that change Mode_ID,
+so config-driven mode switches land on the first repaint instead of
+relying on the EINVAL retry and a follow-up repaint.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ desktop-shell/shell.c                |  37 +-
+ frontend/main.c                      |  18 +
+ include/libweston/libweston.h        |  26 ++
+ libweston/backend-drm/drm-internal.h |  24 ++
+ libweston/backend-drm/drm.c          | 501 ++++++++++++++++++++++++++-
+ libweston/backend-drm/kms.c          |  15 +
+ libweston/backend-drm/modes.c        |   5 +-
+ libweston/compositor.c               |  95 ++++-
+ libweston/input.c                    |   1 +
+ libweston/libinput-device.c          |   1 +
+ libweston/libinput-seat.c            |  53 +++
+ libweston/libweston-internal.h       |   9 +
+ libweston/pixman-renderer.c          |  30 ++
+ libweston/renderer-gl/gl-renderer.c  |   7 +
+ libweston/shell-utils/shell-utils.c  |  17 +-
+ 15 files changed, 813 insertions(+), 26 deletions(-)
+
+diff --git a/desktop-shell/shell.c b/desktop-shell/shell.c
+index 9ba5048ba..5b74105ea 100644
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -789,6 +789,12 @@ touch_move_grab_motion(struct weston_touch_grab *grab, const struct weston_touch
+ 	if (!shsurf || !shsurf->desktop_surface || !move->active)
+ 		return;
+ 
++	/* Ignore the pinned output when dragging windows. */
++	if (shsurf->view && shsurf->view->pinned_output) {
++		free(shsurf->view->pinned_output);
++		shsurf->view->pinned_output = NULL;
++	}
++
+ 	pos = weston_coord_global_add(grab->touch->grab_pos, move->delta);
+ 	pos.c = weston_coord_truncate(pos.c);
+ 	weston_view_set_position(shsurf->view, pos);
+@@ -924,6 +930,12 @@ move_grab_motion(struct weston_pointer_grab *grab,
+ 	if (!shsurf || !shsurf->desktop_surface)
+ 		return;
+ 
++	/* Ignore the pinned output when dragging windows. */
++	if (shsurf->view && shsurf->view->pinned_output) {
++		free(shsurf->view->pinned_output);
++		shsurf->view->pinned_output = NULL;
++	}
++
+ 	pos = constrain_position(move);
+ 	weston_view_set_position(shsurf->view, pos);
+ }
+@@ -1049,6 +1061,12 @@ tablet_tool_move_grab_motion(struct weston_tablet_tool_grab *grab,
+ 	if (!shsurf)
+ 		return;
+ 
++	/* Ignore the pinned output when dragging windows. */
++	if (shsurf->view && shsurf->view->pinned_output) {
++		free(shsurf->view->pinned_output);
++		shsurf->view->pinned_output = NULL;
++	}
++
+ 	pos.c.x += wl_fixed_to_double(move->dx);
+ 	pos.c.y += wl_fixed_to_double(move->dy);
+ 	weston_view_set_position(shsurf->view, pos);
+@@ -3982,6 +4000,7 @@ weston_view_set_initial_position(struct weston_view *view,
+ 	int32_t x, y;
+ 	struct weston_output *output, *target_output = NULL;
+ 	struct shell_output *shoutput;
++	struct weston_output *preferred_output = NULL;
+ 	struct weston_seat *seat;
+ 	pixman_rectangle32_t area;
+ 	struct weston_coord_global pos;
+@@ -4020,13 +4039,17 @@ weston_view_set_initial_position(struct weston_view *view,
+ 		}
+ 	}
+ 
+-	wl_list_for_each(output, &compositor->output_list, link) {
+-		if (weston_output_contains_coord(output, pos)) {
++	wl_list_for_each_reverse(output, &compositor->output_list, link) {
++		if (weston_output_contains_coord(output, pos))
+ 			target_output = output;
+-			break;
+-		}
++
++		if (weston_output_preferred(output))
++			preferred_output = output;
+ 	}
+ 
++	if (preferred_output)
++		target_output = preferred_output;
++
+ 	if (!target_output) {
+ 		pos.c = weston_coord(10 + random() % 400,
+ 				     10 + random() % 400);
+@@ -4553,6 +4576,12 @@ shell_reposition_view_on_output_change(struct weston_view *view)
+ 	if (!visible) {
+ 		struct weston_coord_global pos;
+ 
++		if (ec->pin_output && view->pinned_output)
++			return;
++
++		if (shsurf->state.fullscreen || shsurf->state.maximized)
++			return;
++
+ 		first_output = container_of(ec->output_list.next,
+ 					    struct weston_output, link);
+ 
+diff --git a/frontend/main.c b/frontend/main.c
+index 87d827257..a5e02e448 100644
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -3095,6 +3095,20 @@ drm_backend_output_configure(struct weston_output *output,
+ 	}
+ 	free(s);
+ 
++	weston_config_section_get_string(section, "pos", &s, NULL);
++	if (s) {
++		if (sscanf(s, "%lf,%lf", &output->pos.c.x, &output->pos.c.y) == 2)
++			output->fixed_position = true;
++		free(s);
++	}
++
++	weston_config_section_get_string(section, "size", &s, NULL);
++	if (s) {
++		if (sscanf(s, "%dx%d", &output->width, &output->height) == 2)
++			output->fixed_size = true;
++		free(s);
++	}
++
+ 	if (api->set_mode(output, mode, modeline) < 0) {
+ 		weston_log("Cannot configure output \"%s\" using weston_drm_output_api.\n",
+ 			   output->name);
+@@ -5660,6 +5674,10 @@ wet_main(int argc, char *argv[], const struct weston_testsuite_data *test_data)
+ 				WESTON_OUTPUT_MIRROR_STRETCH;
+ 	}
+ 
++	buf = getenv("WESTON_OUTPUT_PIN");
++	if (buf && buf[0] == '1')
++		wet.compositor->pin_output = true;
++
+ 	protocol_scope =
+ 		weston_log_ctx_add_log_scope(log_ctx, "proto",
+ 					     "Wayland protocol dump for all clients.\n",
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index e48422411..42727e6b3 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -34,6 +34,7 @@ extern "C" {
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <string.h>
+ #include <time.h>
+ #include <pixman.h>
+ #include <xkbcommon/xkbcommon.h>
+@@ -640,6 +641,14 @@ struct weston_output {
+ 	/* Output is ready but waiting for first desktop surface */
+ 	bool lazy_ready;
+ 
++	/* Display freeze */
++	bool freezing;
++
++	bool fixed_position;
++	bool fixed_size;
++
++	double down_scale;
++
+ 	/** when the warm-up freeze started, for the optional timeout */
+ 	struct timespec lazy_ready_start;
+ };
+@@ -920,6 +929,7 @@ typedef void (*weston_touch_device_set_output_func_t)(
+ /** Represents a physical touchscreen input device */
+ struct weston_touch_device {
+ 	char *syspath;			/**< unique name */
++	char *name;			/**< device name */
+ 
+ 	struct weston_touch *aggregate;	/**< weston_touch this is part of */
+ 	struct wl_list link;		/**< in weston_touch::device_list */
+@@ -1696,6 +1706,7 @@ struct weston_compositor {
+ 	uint64_t internal_id_counter;
+ 
+ 	enum weston_output_flow output_flow;
++	bool forced_offscreen;
+ 
+ 	/* Current mirror mode */
+ 	enum weston_output_mirror output_mirror;
+@@ -1710,6 +1721,8 @@ struct weston_compositor {
+ 	bool hide_cursor;
+ 
+ 	int cursor_size;
++
++	bool pin_output;
+ };
+ 
+ struct weston_solid_buffer_values {
+@@ -1930,6 +1943,9 @@ struct weston_view {
+ 	struct weston_output *output;
+ 	struct wl_listener output_destroy_listener;
+ 
++	/* Pinned to this output. */
++	char *pinned_output;
++
+ 	/*
+ 	 * A bitfield of outputs this view intersects - though it may not be
+ 	 * visible on them.
+@@ -3103,4 +3119,14 @@ weston_output_set_primary(struct weston_output *output);
+ }
+ #endif
+ 
++static inline bool
++weston_output_preferred(struct weston_output *output) {
++	const char *preferred_output = getenv("WESTON_OUTPUT_PREFERRED");
++
++	if (!output || output->destroying || !preferred_output)
++		return false;
++
++	return !strcmp(output->name, preferred_output);
++}
++
+ #endif
+diff --git a/libweston/backend-drm/drm-internal.h b/libweston/backend-drm/drm-internal.h
+index 73d120a68..8208ea1ab 100644
+--- a/libweston/backend-drm/drm-internal.h
++++ b/libweston/backend-drm/drm-internal.h
+@@ -135,6 +135,8 @@
+ #define DRM_HOTPLUG_DEBOUNCE_MS	1000
+ 
+ #define DRM_MAX_BUFFERS		16
++#define WESTON_DRM_CONFIG_FILE	"/tmp/.weston_drm.conf"
++#define DRM_CONFIG_UPDATE_MS	100
+ 
+ /**
+  * Represents the values of an enum-type KMS property
+@@ -316,6 +318,11 @@ struct drm_backend {
+ 
+ 	/* Master mode flag, controls CRTC management */
+ 	bool master;
++
++	struct wl_listener output_create_listener;
++
++	struct wl_event_source *config_timer;
++	struct stat config_stat;
+ };
+ 
+ struct drm_mode {
+@@ -693,6 +700,11 @@ struct drm_output {
+ 	uint32_t hdr_output_metadata_blob_id;
+ 	uint64_t ackd_color_outcome_serial;
+ 
++	/* Mode blob of the last state this output successfully committed,
++	 * used to arm DRM_MODE_ATOMIC_ALLOW_MODESET when a commit carries
++	 * a mode change. */
++	uint32_t mode_committed_blob_id;
++
+ 	unsigned max_bpc;
+ 	enum wdrm_colorspace connector_colorspace;
+ 
+@@ -742,6 +754,11 @@ struct drm_output {
+ 
+ 	enum wdrm_color_format connector_color_format;
+ 
++	bool offscreen;
++
++	pixman_box32_t plane_bounds;
++
++	uint32_t original_transform;
+ };
+ 
+ void
+@@ -900,6 +917,13 @@ drm_mode_list_destroy(struct drm_device *device, struct wl_list *mode_list);
+ void
+ drm_output_print_modes(struct drm_output *output);
+ 
++struct drm_mode *
++drm_output_choose_initial_mode(struct drm_device *device,
++			       struct drm_output *output,
++			       enum weston_drm_backend_output_mode mode,
++			       const char *modeline,
++			       const drmModeModeInfo *current_mode);
++
+ int
+ drm_output_set_mode(struct weston_output *base,
+ 		    enum weston_drm_backend_output_mode mode,
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index 99f4f0208..541770049 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -40,6 +40,7 @@
+ #include <linux/vt.h>
+ #include <assert.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <time.h>
+ #include <poll.h>
+ 
+@@ -74,6 +75,8 @@
+ 
+ static const char default_seat[] = "seat0";
+ 
++static int config_timer_handler(void *data);
++
+ void
+ drm_device_recovery_schedule(struct drm_device *device)
+ {
+@@ -567,6 +570,8 @@ drm_output_render(struct drm_output_state *state)
+ 	pixman_region32_t damage, scanout_damage;
+ 	pixman_box32_t *rects;
+ 	int n_rects;
++	int sw, sh, dx, dy, dw, dh;
++	bool scaling;
+ 
+ 	scanout_state = drm_output_state_get_plane(state, scanout_plane);
+ 	weston_assert_ptr_null(c, scanout_state->fb);
+@@ -615,19 +620,41 @@ drm_output_render(struct drm_output_state *state)
+ 		goto out;
+ 	}
+ 
++	sw = fb->width * output->base.down_scale;
++	sh = fb->height * output->base.down_scale;
++
++	dx = output->plane_bounds.x1;
++	dy = output->plane_bounds.y1;
++	dw = output->plane_bounds.x2 - output->plane_bounds.x1;
++	dh = output->plane_bounds.y2 - output->plane_bounds.y1;
++
++	if (!dw || !dh) {
++		mode = to_drm_mode(output->base.current_mode);
++		dw = mode->mode_info.hdisplay;
++		dh = mode->mode_info.vdisplay;
++	}
++
++	scaling = sw != dw || sh != dh;
++
++	if (scaling && !output->scanout_handle->plane->can_scale) {
++		weston_log("Failed to scale the framebuffer\n");
++		drm_fb_unref(fb);
++		drm_plane_state_put_back(scanout_state);
++		goto out;
++	}
++
+ 	scanout_state->fb = fb;
+ 	scanout_state->handle = output->scanout_handle;
+ 
+ 	scanout_state->src_x = 0;
+ 	scanout_state->src_y = 0;
+-	scanout_state->src_w = fb->width << 16;
+-	scanout_state->src_h = fb->height << 16;
++	scanout_state->src_w = sw << 16;
++	scanout_state->src_h = sh << 16;
+ 
+-	mode = to_drm_mode(output->base.current_mode);
+-	scanout_state->dest_x = 0;
+-	scanout_state->dest_y = 0;
+-	scanout_state->dest_w = mode->mode_info.hdisplay;
+-	scanout_state->dest_h = mode->mode_info.vdisplay;
++	scanout_state->dest_x = dx;
++	scanout_state->dest_y = dy;
++	scanout_state->dest_w = dw;
++	scanout_state->dest_h = dh;
+ 
+ 	scanout_state->zpos = scanout_plane->zpos_min;
+ 
+@@ -956,6 +983,7 @@ drm_output_repaint(struct weston_output *output_base)
+ 	 * valid output state here. */
+ 	state = drm_pending_state_get_output(pending_state, output);
+ 	weston_assert_ptr_not_null(compositor, state);
++	state->dpms = output->offscreen ? WESTON_DPMS_OFF : WESTON_DPMS_ON;
+ 
+ 	if (output->cursor_handle) {
+ 		cursor_plane = output->cursor_handle->plane;
+@@ -3153,6 +3181,8 @@ drm_output_enable(struct weston_output *base)
+ 	output->base.set_dpms = drm_set_dpms;
+ 	output->base.switch_mode = drm_output_switch_mode;
+ 
++	output->original_transform = output->base.transform;
++
+ 	if (device->atomic_modeset)
+ 		weston_output_update_capture_info(base,
+ 						  WESTON_OUTPUT_CAPTURE_SOURCE_WRITEBACK,
+@@ -4335,7 +4365,15 @@ drm_shutdown(struct weston_backend *backend)
+ 
+ 	udev_input_destroy(&b->input);
+ 
+-	wl_event_source_remove(b->hotplug_update_timer);
++	if (b->output_create_listener.notify) {
++		wl_list_remove(&b->output_create_listener.link);
++		b->output_create_listener.notify = NULL;
++	}
++
++	if (b->hotplug_update_timer)
++		wl_event_source_remove(b->hotplug_update_timer);
++	if (b->config_timer)
++		wl_event_source_remove(b->config_timer);
+ 	wl_event_source_remove(b->udev_drm_source);
+ 	wl_event_source_remove(b->perf_page_flips_stats.pageflip_timer_counter);
+ 
+@@ -4805,6 +4843,17 @@ next:
+ 	free(tokenize);
+ }
+ 
++static void
++output_create_notify(struct wl_listener *listener, void *data)
++{
++	struct drm_backend *b = container_of(listener, struct drm_backend,
++					     output_create_listener);
++
++	/* Force reload config */
++	memset(&b->config_stat, 0, sizeof(b->config_stat));
++	config_timer_handler(b);
++}
++
+ static const struct weston_drm_output_api api = {
+ 	drm_output_set_mode,
+ 	drm_output_set_gbm_format,
+@@ -4813,6 +4862,435 @@ static const struct weston_drm_output_api api = {
+ 	drm_output_set_content_type,
+ };
+ 
++static void
++drm_output_rotate(struct drm_output *output, int rotate)
++{
++	uint32_t transform = output->original_transform;
++	uint32_t rot = (uint32_t)(((rotate % 4) + 4) % 4);
++
++	/* A hacky way to rotate the output transform */
++	transform = (transform / 4) * 4 + (transform + rot) % 4;
++
++	if (output->base.transform == transform)
++		return;
++
++	weston_output_set_transform(&output->base, transform);
++	weston_output_damage(&output->base);
++}
++
++static void
++drm_output_modeset(struct drm_output *output, const char *modeline)
++{
++	struct drm_backend *b = to_drm_backend(output->base.compositor);
++	struct weston_head *head_base = weston_output_get_first_head(&output->base);
++	struct drm_head *head = head_base ? to_drm_head(head_base) : NULL;
++	struct drm_mode *mode;
++
++	if (!head)
++		return;
++
++	/* Unable to switch mode, let's retry later */
++	if (output->atomic_complete_pending) {
++		memset(&b->config_stat, 0, sizeof(b->config_stat));
++		return;
++	}
++
++	mode = drm_output_choose_initial_mode(b->drm, output,
++					      WESTON_DRM_BACKEND_OUTPUT_PREFERRED,
++					      modeline,
++					      &head->inherited_mode);
++	if (!mode) {
++		weston_log("Output %s: failed to choose mode '%s'\n",
++			   output->base.name, modeline);
++		return;
++	}
++
++	weston_output_mode_set_native(&output->base, &mode->base,
++				      output->base.current_scale);
++	weston_output_damage(&output->base);
++
++	if (output->base.current_mode) {
++		mode = to_drm_mode(output->base.current_mode);
++		weston_log("Output %s changed to %dx%d@%d for mode(%s)\n",
++			   output->base.name,
++			   mode->mode_info.hdisplay, mode->mode_info.vdisplay,
++			   mode->mode_info.vrefresh,
++			   modeline);
++	}
++}
++
++static void
++drm_output_set_size(struct drm_output *output, const int w, const int h)
++{
++	struct weston_mode *mode;
++
++	if (w <= 0 || h <= 0)
++		return;
++
++	/* Without a mode there is nothing to resize, and the mode
++	 * handling below would dereference it. */
++	if (!output->base.current_mode)
++		return;
++
++	if (output->base.fixed_size &&
++	    output->base.current_mode->width == w &&
++	    output->base.current_mode->height == h)
++		return;
++
++	wl_list_for_each(mode, &output->base.mode_list, link) {
++		mode->width = w;
++		mode->height = h;
++	}
++
++	output->base.fixed_size = true;
++
++	weston_output_set_transform(&output->base, output->base.transform);
++
++	drm_output_print_modes(output);
++
++	drm_output_apply_mode(output);
++}
++
++static void
++config_handle_output(struct drm_backend *b, const char *name,
++		     const char *config)
++{
++	struct weston_output *base_output;
++	struct weston_head *base_head;
++	struct drm_output *output;
++	struct drm_head *head;
++	bool is_all = !strcmp(name, "all");
++
++	if (!is_all) {
++		if (!strcmp(config, "primary")) {
++			setenv("WESTON_DRM_PRIMARY", name, 1);
++			weston_compositor_schedule_heads_changed(b->compositor);
++			return;
++		} else if (!strcmp(config, "prefer")) {
++			setenv("WESTON_OUTPUT_PREFERRED", name, 1);
++			return;
++		} else if (!strncmp(config, "input=", strlen("input="))) {
++			weston_input_bind_output(&b->input,
++						 name,
++						 config + strlen("input="));
++			return;
++		}
++	}
++
++	wl_list_for_each(base_head, &b->compositor->head_list, compositor_link) {
++		head = to_drm_head(base_head);
++		if (!head || (!is_all && strcmp(name, base_head->name)))
++			continue;
++
++		base_output = base_head->output;
++		if (!base_output)
++			continue;
++
++		output = to_drm_output(base_output);
++		if (!strncmp(config, "rotate", strlen("rotate"))) {
++			int rotate = atoi(config + strlen("rotate")) / 90;
++			drm_output_rotate(output, rotate);
++		} else if (!strncmp(config, "mode=", strlen("mode="))) {
++			drm_output_modeset(output, config + strlen("mode="));
++		} else if (!strcmp(config, "freeze")) {
++			output->base.freezing = true;
++		} else if (!strcmp(config, "offscreen")) {
++			output->offscreen = true;
++			weston_output_power_off(base_output);
++		} else if (!strcmp(config, "off")) {
++			output->base.freezing = true;
++			output->offscreen = true;
++			weston_output_power_off(base_output);
++		} else if (!strcmp(config, "unfreeze") ||
++			   !strcmp(config, "on")) {
++			output->base.freezing = false;
++			output->offscreen = false;
++			weston_output_power_on(base_output);
++		} else if (!strncmp(config, "down-scale=",
++				    strlen("down-scale="))) {
++			double down_scale =
++				atof(config + strlen("down-scale="));
++			/* Rockchip hw constraint: max 8x scaling */
++			if (down_scale == base_output->down_scale ||
++			    down_scale < 0.125 || down_scale > 1)
++				continue;
++
++			base_output->down_scale = down_scale;
++			output->force_rebuild_state = true;
++			weston_output_damage(base_output);
++		} else if (!strncmp(config, "size=", strlen("size="))) {
++			int w, h;
++
++			if (sscanf(config, "size=%dx%d", &w, &h) != 2)
++				continue;
++
++			drm_output_set_size(output, w, h);
++		} else if (!strncmp(config, "pos=", strlen("pos="))) {
++			struct weston_coord_global pos;
++			int x, y;
++
++			if (sscanf(config, "pos=%d,%d", &x, &y) != 2)
++				continue;
++
++			pos.c = weston_coord(x, y);
++			/* Set the position without marking the output flow
++			 * dirty: that latch is never cleared and would
++			 * disable the flow layout and all reflows. The
++			 * output is pinned with fixed_position instead. */
++			weston_output_set_position(base_output, pos);
++			base_output->fixed_position = true;
++
++			weston_compositor_reflow_outputs(b->compositor);
++		} else if (!strncmp(config, "rect=", strlen("rect="))) {
++			int x1, y1, x2, y2, ret;
++
++			ret = sscanf(config, "rect=<%d,%d,%d,%d>",
++				     &x1, &y1, &x2, &y2);
++			if (ret != 4 || x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1)
++				continue;
++
++			output->plane_bounds.x1 = x1;
++			output->plane_bounds.y1 = y1;
++			output->plane_bounds.x2 = x2;
++			output->plane_bounds.y2 = y2;
++			output->force_rebuild_state = true;
++			weston_output_schedule_repaint(base_output);
++		}
++	}
++}
++
++static void
++config_handle_compositor(struct drm_backend *b, const char *key,
++			 const char *value)
++{
++	if (!strcmp(key, "state")) {
++		if (!strcmp(value, "sleep")) {
++			b->compositor->forced_offscreen = false;
++			weston_compositor_sleep(b->compositor);
++		} else if (!strcmp(value, "block")) {
++			udev_input_disable(&b->input);
++		} else if (!strcmp(value, "freeze")) {
++			b->compositor->forced_offscreen = true;
++			udev_input_disable(&b->input);
++			weston_compositor_offscreen(b->compositor);
++		} else if (!strcmp(value, "offscreen")) {
++			/* Enter config-forced offscreen mode and turn off DPMS. */
++			b->compositor->forced_offscreen = true;
++			weston_compositor_sleep(b->compositor);
++			weston_compositor_offscreen(b->compositor);
++			udev_input_enable(&b->input);
++		} else if (!strcmp(value, "off")) {
++			b->compositor->forced_offscreen = false;
++			udev_input_disable(&b->input);
++			weston_compositor_sleep(b->compositor);
++		} else if (!strcmp(value, "on") || !strcmp(value, "unfreeze")) {
++			b->compositor->forced_offscreen = false;
++			weston_compositor_wake(b->compositor);
++			weston_compositor_damage_all(b->compositor);
++			udev_input_enable(&b->input);
++		} else {
++			weston_log("Unknown compositor state '%s'\n", value);
++		}
++	} else if (!strcmp(key, "hotplug")) {
++		if (!strcmp(value, "off"))
++			wl_event_source_fd_update(b->udev_drm_source, 0);
++		else if (!strcmp(value, "on"))
++			wl_event_source_fd_update(b->udev_drm_source,
++						  WL_EVENT_READABLE);
++		else if (!strcmp(value, "force"))
++			hotplug_update_handler(b);
++	} else if (!strcmp(key, "cursor")) {
++		if (!strcmp(value, "hide"))
++			b->compositor->hide_cursor = true;
++		else if (!strcmp(value, "show"))
++			b->compositor->hide_cursor = false;
++
++		b->compositor->view_list_needs_rebuild = true;
++		weston_compositor_damage_all(b->compositor);
++	} else if (!strcmp(key, "mirror")) {
++		/* Set output mirror mode (off/stretch/fit) */
++		if (!strcmp(value, "off"))
++			b->compositor->output_mirror =
++				WESTON_OUTPUT_MIRROR_NONE;
++		else if (!strcmp(value, "stretch"))
++			b->compositor->output_mirror =
++				WESTON_OUTPUT_MIRROR_STRETCH;
++		else if (!strcmp(value, "fit") || !strcmp(value, "on"))
++			b->compositor->output_mirror =
++				WESTON_OUTPUT_MIRROR_FIT;
++		weston_compositor_schedule_heads_changed(b->compositor);
++	} else if (!strcmp(key, "output")) {
++		if (!strcmp(value, "pin"))
++			b->compositor->pin_output = true;
++		else if (!strcmp(value, "unpin"))
++			b->compositor->pin_output = false;
++		else if (!strcmp(value, "refresh"))
++			drm_device_recovery_required(b->drm);
++
++		weston_compositor_damage_all(b->compositor);
++	}
++}
++
++/* Dynamic touch calibration via config file.
++ * Format: calibration:<device>:<matrix|restore|clear>
++ * Device can be syspath basename or device name.
++ */
++static void
++config_handle_calibration(struct drm_backend *b, const char *name,
++			  const char *config)
++{
++	struct weston_seat *seat;
++	struct weston_touch *touch;
++	struct weston_touch_device *device;
++	struct weston_touch_device_matrix calibration;
++	bool parsed_matrix = false;
++
++	if (!strcmp(config, "clear")) {
++		calibration.m[0] = 1;
++		calibration.m[1] = 0;
++		calibration.m[2] = 0;
++		calibration.m[3] = 0;
++		calibration.m[4] = 1;
++		calibration.m[5] = 0;
++		parsed_matrix = true;
++	} else if (strcmp(config, "restore") != 0) {
++		int i;
++
++		if (sscanf(config, "%f %f %f %f %f %f",
++			   &calibration.m[0], &calibration.m[1],
++			   &calibration.m[2], &calibration.m[3],
++			   &calibration.m[4], &calibration.m[5]) != 6)
++			return;
++		for (i = 0; i < 6; i++) {
++			if (!isfinite(calibration.m[i]))
++				return;
++		}
++		parsed_matrix = true;
++	}
++
++	wl_list_for_each(seat, &b->compositor->seat_list, link) {
++		touch = weston_seat_get_touch(seat);
++		if (!touch)
++			continue;
++
++		wl_list_for_each(device, &touch->device_list, link) {
++			const char *slash, *sysname;
++			bool match = false;
++
++			if (!weston_touch_device_can_calibrate(device))
++				continue;
++
++			if (device->syspath) {
++				slash = strrchr(device->syspath, '/');
++				sysname = slash ? slash + 1 : device->syspath;
++				if (!strcmp(sysname, name))
++					match = true;
++			}
++			if (!match && device->name && !strcmp(device->name, name))
++				match = true;
++
++			if (!match)
++				continue;
++
++			if (!parsed_matrix) {
++				calibration = device->saved_calibration;
++				if (calibration.m[0] == 0 && calibration.m[1] == 0 &&
++				    calibration.m[2] == 0 && calibration.m[3] == 0 &&
++				    calibration.m[4] == 0 && calibration.m[5] == 0) {
++					weston_log("touch calibration restore: no matrix saved, ignoring\n");
++					continue;
++				}
++			}
++
++			device->ops->set_calibration(device, &calibration);
++		}
++	}
++}
++
++static int
++config_timer_handler(void *data)
++{
++	struct drm_backend *b = data;
++	struct stat st, *old_st = &b->config_stat;
++	char line[1536];
++	const char *config_file;
++	FILE *conf_fp;
++	int fd;
++
++	wl_event_source_timer_update(b->config_timer, DRM_CONFIG_UPDATE_MS);
++
++	config_file = getenv("WESTON_DRM_CONFIG");
++	if (!config_file)
++		config_file = WESTON_DRM_CONFIG_FILE;
++
++	if (lstat(config_file, &st) < 0 || !S_ISREG(st.st_mode))
++		return 0;
++
++	if (st.st_ino == old_st->st_ino && st.st_size == old_st->st_size &&
++	    st.st_mtime && st.st_mtime == old_st->st_mtime) {
++#ifdef __USE_XOPEN2K8
++		if (st.st_mtim.tv_nsec == old_st->st_mtim.tv_nsec)
++			return 0;
++#else
++		if (st.st_mtimensec == old_st->st_mtimensec)
++			return 0;
++#endif
++	}
++
++	fd = open(config_file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0)
++		return 0;
++
++	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
++		close(fd);
++		return 0;
++	}
++
++	conf_fp = fdopen(fd, "r");
++	if (!conf_fp) {
++		close(fd);
++		return 0;
++	}
++
++	*old_st = st;
++
++	/**
++	 * Parse configs, formatted as <type>:<key>:<value>
++	 * For example:
++	 *	output:all:rotate90
++	 *	compositor:state:off
++	 */
++	while (fgets(line, sizeof(line), conf_fp)) {
++		char *c1, *c2, *nl;
++
++		nl = strchr(line, '\n');
++		if (nl)
++			*nl = '\0';
++		if (line[0] == '\0' || line[0] == '#')
++			continue;
++
++		c1 = strchr(line, ':');
++		if (!c1)
++			continue;
++		*c1++ = '\0';
++
++		c2 = strchr(c1, ':');
++		if (!c2)
++			continue;
++		*c2++ = '\0';
++
++		if (!strcmp(line, "output"))
++			config_handle_output(b, c1, c2);
++		else if (!strcmp(line, "compositor"))
++			config_handle_compositor(b, c1, c2);
++		else if (!strcmp(line, "calibration"))
++			config_handle_calibration(b, c1, c2);
++	}
++
++	fclose(conf_fp);
++	return 0;
++}
++
+ static struct drm_backend *
+ drm_backend_create(struct weston_compositor *compositor,
+ 		   struct weston_drm_backend_config *config)
+@@ -5013,6 +5491,10 @@ drm_backend_create(struct weston_compositor *compositor,
+ 		goto err_udev_monitor;
+ 	}
+ 
++	b->output_create_listener.notify = output_create_notify;
++	wl_signal_add(&b->compositor->output_created_signal,
++		      &b->output_create_listener);
++
+ 	weston_compositor_add_debug_binding(compositor, KEY_O,
+ 					    planes_binding, b);
+ 	weston_compositor_add_debug_binding(compositor, KEY_C,
+@@ -5075,6 +5557,9 @@ drm_backend_create(struct weston_compositor *compositor,
+ 	b->hotplug_update_timer =
+ 		wl_event_loop_add_timer(loop, hotplug_update_handler, b);
+ 
++	b->config_timer =
++		wl_event_loop_add_timer(loop, config_timer_handler, b);
++
+ 	return b;
+ 
+ err_udev_monitor:
+diff --git a/libweston/backend-drm/kms.c b/libweston/backend-drm/kms.c
+index f2f88a7e9..3ff0ec10f 100644
+--- a/libweston/backend-drm/kms.c
++++ b/libweston/backend-drm/kms.c
+@@ -963,6 +963,12 @@ drm_output_assign_state(struct drm_output_state *state,
+ 
+ 	output->state_cur = state;
+ 
++	/* Record the mode this state committed, so later commits can tell
++	 * when a new mode needs the modeset allowance. */
++	if (state->dpms == WESTON_DPMS_ON && output->base.current_mode)
++		output->mode_committed_blob_id =
++			to_drm_mode(output->base.current_mode)->blob_id;
++
+ 	if (device->atomic_modeset && mode == DRM_STATE_APPLY_ASYNC) {
+ 		drm_debug(b, "\t[CRTC:%u] setting pending flip\n",
+ 			  output->crtc->crtc_id);
+@@ -1923,6 +1929,15 @@ drm_output_apply_state_atomic(struct drm_output_state *state,
+ 		if (ret != 0)
+ 			return ret;
+ 
++		/* A commit that changes Mode_ID on a live CRTC requires
++		 * the modeset allowance; arm it whenever the mode we are
++		 * committing differs from the one last successfully
++		 * committed, so a mode switch never has to depend on a
++		 * follow-up repaint, nor on the kernel rejecting the
++		 * first attempt. */
++		if (output->mode_committed_blob_id != current_mode->blob_id)
++			*flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
++
+ 		ret |= crtc_add_prop(req, crtc, WDRM_CRTC_MODE_ID,
+ 				     current_mode->blob_id);
+ 		ret |= crtc_add_prop(req, crtc, WDRM_CRTC_ACTIVE, 1);
+diff --git a/libweston/backend-drm/modes.c b/libweston/backend-drm/modes.c
+index 5451a3f8e..2d7939509 100644
+--- a/libweston/backend-drm/modes.c
++++ b/libweston/backend-drm/modes.c
+@@ -641,6 +641,9 @@ drm_output_add_mode(struct drm_output *output, const drmModeModeInfo *info)
+ 	if (b->virtual_width && b->virtual_height) {
+ 		mode->base.width = b->virtual_width;
+ 		mode->base.height = b->virtual_height;
++	} else if (output->base.fixed_size) {
++		mode->base.width = output->base.width;
++		mode->base.height = output->base.height;
+ 	}
+ 
+ 	mode->base.refresh = drm_refresh_rate_mHz(info);
+@@ -868,7 +871,7 @@ update_head_from_connector(struct drm_head *head)
+  * @param current_mode Mode currently being displayed on this output
+  * @returns A mode from the output's mode list, or NULL if none available
+  */
+-static struct drm_mode *
++struct drm_mode *
+ drm_output_choose_initial_mode(struct drm_device *device,
+ 			       struct drm_output *output,
+ 			       enum weston_drm_backend_output_mode mode,
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index f20bb44d2..6c2eff1fc 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -1756,6 +1756,7 @@ get_view_layer(struct weston_view *view)
+ static void
+ weston_surface_assign_output(struct weston_surface *es)
+ {
++	struct weston_compositor *ec = es->compositor;
+ 	struct weston_output *new_output;
+ 	struct weston_view *view;
+ 	pixman_region32_t region;
+@@ -1833,10 +1834,11 @@ weston_surface_assign_output(struct weston_surface *es)
+ 			continue;
+ 		}
+ 
+-		/* All else being equal, prefer the primary backend */
+-		if (area == max && new_output &&
+-		    view->output->backend == es->compositor->primary_backend) {
+-			new_output = view->output;
++		/* All else being equal, prefer the preferred or primary backend */
++		if (area == max && new_output) {
++			if (weston_output_preferred(view->output) ||
++			    view->output->backend == ec->primary_backend)
++				new_output = view->output;
+ 		}
+ 	}
+ 	pixman_region32_fini(&region);
+@@ -1935,6 +1937,18 @@ weston_view_assign_output(struct weston_view *ev)
+ 
+ 		mask |= 1u << output->id;
+ 
++		/* Pin view to output if compositor-wide pinning is enabled. */
++		if (ec->pin_output && ev->pinned_output) {
++			/* Only assign to matching output. */
++			if (!strcmp(output->name, ev->pinned_output)) {
++				new_output = output;
++				break;
++			}
++
++			/* Ignore other outputs */
++			continue;
++		}
++
+ 		/* Regardless of what we have now, even if it's off, a turned
+ 		 * off output is not better.
+ 		 */
+@@ -1950,16 +1964,30 @@ weston_view_assign_output(struct weston_view *ev)
+ 			continue;
+ 		}
+ 
+-		/* All else being equal, prefer the primary backend without
+-		 * letting a later output clobber an earlier winner. */
+-		if (new_output && new_output_area == area &&
+-		    new_output->backend != ec->primary_backend &&
+-		    output->backend == ec->primary_backend) {
+-			new_output = output;
++		/* All else being equal, prefer the preferred or primary backend
++		 * without letting a later output clobber an earlier winner. */
++		if (new_output && new_output_area == area) {
++			if (weston_output_preferred(output) &&
++			    !weston_output_preferred(new_output))
++				new_output = output;
++			else if (!weston_output_preferred(new_output) &&
++				 new_output->backend != ec->primary_backend &&
++				 output->backend == ec->primary_backend)
++				new_output = output;
+ 		}
+ 	}
+ 	pixman_region32_fini(&region);
+ 
++	if (ec->pin_output) {
++		/* Pin view to new output */
++		if (!ev->pinned_output && new_output)
++			ev->pinned_output = strdup(new_output->name);
++
++		/* Don't show pinned view on other outputs */
++		if (ev->pinned_output && !new_output)
++			mask = 0;
++	}
++
+ out:
+ 	weston_view_set_output_mask(ev, mask);
+ 	weston_view_set_output(ev, new_output);
+@@ -2939,6 +2967,10 @@ weston_view_destroy(struct weston_view *view)
+ 	wl_list_remove(&view->surface_link);
+ 
+ 	free(view->internal_name);
++
++	if (view->pinned_output)
++		free(view->pinned_output);
++
+ 	free(view);
+ }
+ 
+@@ -4625,6 +4657,9 @@ weston_output_should_freeze(struct weston_output *output)
+ 	bool has_desktop_surface;
+ 	bool resizing = false;
+ 
++	if (output->freezing)
++		return true;
++
+ 	weston_compositor_read_presentation_clock(output->compositor, &now);
+ 
+ 	if (clock_gettime(CLOCK_MONOTONIC, &cap_now) != 0)
+@@ -6714,6 +6749,11 @@ weston_compositor_wake(struct weston_compositor *compositor)
+ {
+ 	uint32_t old_state = compositor->state;
+ 
++	/* Prevent waking up from config-forced offscreen state via input,
++	 * while still allowing VT-switch session resume to wake normally. */
++	if (compositor->forced_offscreen)
++		return;
++
+ 	/* The state needs to be changed before emitting the wake
+ 	 * signal because that may try to schedule a repaint which
+ 	 * will not work if the compositor is still sleeping */
+@@ -7155,7 +7195,7 @@ weston_compositor_call_heads_changed(void *data)
+  * \ingroup compositor
+  * \internal
+  */
+-static void
++WL_EXPORT void
+ weston_compositor_schedule_heads_changed(struct weston_compositor *compositor)
+ {
+ 	struct wl_event_loop *loop;
+@@ -8058,10 +8098,35 @@ weston_compositor_reflow_outputs(struct weston_compositor *compositor)
+ 		return;
+ 
+ 	next_x = next_y = 0;
++
++	/* A pinned output keeps its place: the layout starts after
++	 * every pinned output, so the laid-out outputs cannot end up
++	 * on top of one, whatever order the outputs are in. */
++	wl_list_for_each(output, &compositor->output_list, link) {
++		if (output->destroying || output->mirror_of ||
++		    !output->fixed_position)
++			continue;
++
++		if (compositor->output_flow ==
++		    WESTON_OUTPUT_FLOW_HORIZONTAL) {
++			int end = output->pos.c.x + output->width;
++
++			if (end > next_x)
++				next_x = end;
++		} else if (compositor->output_flow ==
++			   WESTON_OUTPUT_FLOW_VERTICAL) {
++			int end = output->pos.c.y + output->height;
++
++			if (end > next_y)
++				next_y = end;
++		}
++	}
++
+ 	wl_list_for_each(output, &compositor->output_list, link) {
+ 		struct weston_coord_global pos;
+ 
+-		if (output->destroying || output->mirror_of)
++		if (output->destroying || output->mirror_of ||
++		    output->fixed_position)
+ 			continue;
+ 
+ 		pos.c = weston_coord(next_x, next_y);
+@@ -8925,6 +8990,10 @@ weston_output_set_transform(struct weston_output *output,
+ 
+ 	weston_compositor_reflow_outputs(output->compositor);
+ 
++	/* Notify clients of the change for output size */
++	wl_signal_emit(&output->compositor->output_resized_signal,
++		       output);
++
+ 	/* Notify clients of the change for output transform. */
+ 	wl_list_for_each(head, &output->head_list, output_link) {
+ 		wl_resource_for_each(resource, &head->resource_list) {
+@@ -9240,6 +9309,8 @@ weston_output_init(struct weston_output *output,
+ 	/* Can't use -1 on uint32_t and 0 is valid enum value */
+ 	output->transform = UINT32_MAX;
+ 
++	output->down_scale = 1.0f;
++
+ 	pixman_region32_init(&output->region);
+ 	wl_list_init(&output->mode_list);
+ 
+diff --git a/libweston/input.c b/libweston/input.c
+index 773d67e0a..ef49e4387 100644
+--- a/libweston/input.c
++++ b/libweston/input.c
+@@ -178,6 +178,7 @@ weston_touch_device_destroy(struct weston_touch_device *device)
+ 	wl_list_remove(&device->link);
+ 	wl_signal_emit(&device->destroy_signal, device);
+ 	free(device->syspath);
++	free(device->name);
+ 	free(device);
+ }
+ 
+diff --git a/libweston/libinput-device.c b/libweston/libinput-device.c
+index 5ad2ea5b6..e8db76669 100644
+--- a/libweston/libinput-device.c
++++ b/libweston/libinput-device.c
+@@ -452,6 +452,7 @@ create_touch_device(struct evdev_device *device)
+ 					udev_device_get_syspath(udev_device),
+ 					device, ops,
+ 					touch_set_output);
++	touch_device->name = strdup(libinput_device_get_name(device->device));
+ 
+ 	udev_device_unref(udev_device);
+ 
+diff --git a/libweston/libinput-seat.c b/libweston/libinput-seat.c
+index 80799e424..ac3326e82 100644
+--- a/libweston/libinput-seat.c
++++ b/libweston/libinput-seat.c
+@@ -331,6 +331,10 @@ udev_input_enable(struct udev_input *input)
+ 	struct udev_seat *seat;
+ 	int devices_found = 0;
+ 
++	/* Already enabled */
++	if (input->libinput_source && !input->suspended)
++		return 0;
++
+ 	loop = wl_display_get_event_loop(c->wl_display);
+ 	fd = libinput_get_fd(input->libinput);
+ 	input->libinput_source =
+@@ -557,3 +561,52 @@ udev_seat_get_named(struct udev_input *input, const char *seat_name)
+ 
+ 	return udev_seat_create(input, seat_name);
+ }
++
++/* Bind input devices to output based on pattern matching. */
++void
++weston_input_bind_output(struct udev_input *input, const char *output_name, const char *match)
++{
++	struct evdev_device *device;
++	struct udev_seat *seat;
++	const char *sysname, *name;
++	int len = strlen(match);
++	int clear = !len;
++
++	/* Handle pattern match */
++	if (len && match[len - 1] == '*')
++		len--;
++
++	/* Only the seats of this input: the global seat list also holds
++	 * the seats of other backends (e.g. VNC), and those are not
++	 * udev_seats. */
++	wl_list_for_each(seat, &input->seat_list, link) {
++		wl_list_for_each(device, &seat->devices_list, link) {
++			if (clear) {
++				/* Clear all bound input devices */
++				if (!device->output_name ||
++				    strcmp(device->output_name, output_name))
++					continue;
++
++				free(device->output_name);
++				device->output_name = NULL;
++				continue;
++			}
++
++			sysname = libinput_device_get_sysname(device->device);
++			name = libinput_device_get_name(device->device);
++
++			if (!len || !strncmp(name, match, len) ||
++			    !strncmp(sysname, match, len)) {
++				if (device->output_name) {
++					free(device->output_name);
++					device->output_name = NULL;
++				}
++
++				if (output_name)
++					device->output_name = strdup(output_name);
++			}
++		}
++
++		udev_seat_update_output(seat);
++	}
++}
+diff --git a/libweston/libweston-internal.h b/libweston/libweston-internal.h
+index 8a7e88696..eb43701ce 100644
+--- a/libweston/libweston-internal.h
++++ b/libweston/libweston-internal.h
+@@ -248,6 +248,8 @@ struct weston_renderer {
+ 
+ };
+ 
++struct udev_input;
++
+ struct weston_tearing_control {
+ 	struct weston_surface *surface;
+ 	bool may_tear;
+@@ -317,6 +319,9 @@ touch_calibrator_mode_changed(struct weston_compositor *compositor);
+ int
+ noop_renderer_init(struct weston_compositor *ec);
+ 
++void
++weston_compositor_schedule_heads_changed(struct weston_compositor *compositor);
++
+ void
+ weston_compositor_add_head(struct weston_compositor *compositor,
+ 			   struct weston_head *head);
+@@ -394,6 +399,10 @@ weston_compositor_xkb_destroy(struct weston_compositor *ec);
+ int
+ weston_input_init(struct weston_compositor *compositor);
+ 
++void
++weston_input_bind_output(struct udev_input *input,
++			 const char *output_name, const char *match);
++
+ /* weston_output */
+ 
+ void
+diff --git a/libweston/pixman-renderer.c b/libweston/pixman-renderer.c
+index 8d6dac30a..6b7db96b8 100644
+--- a/libweston/pixman-renderer.c
++++ b/libweston/pixman-renderer.c
+@@ -325,6 +325,27 @@ repaint_region(struct weston_paint_node *pnode,
+ 	else
+ 		filter = PIXMAN_FILTER_NEAREST;
+ 
++	if (output->down_scale != 1.0f) {
++		struct weston_matrix matrix;
++		pixman_region32_t clip;
++
++		weston_matrix_init(&matrix);
++		weston_matrix_scale(&matrix, output->down_scale,
++				    output->down_scale, 1);
++
++		pixman_region32_init(&clip);
++		weston_matrix_transform_region(&clip, &matrix, repaint_output);
++
++		pixman_image_set_clip_region32(target_image, &clip);
++		pixman_region32_fini(&clip);
++
++		weston_matrix_init(&matrix);
++		weston_matrix_scale(&matrix, 1.0f / output->down_scale,
++				    1.0f / output->down_scale, 1);
++		weston_matrix_multiply(&matrix, &pnode->output_to_buffer_matrix);
++		weston_matrix_to_pixman_transform(&transform, &matrix);
++	}
++
+ 	if (ps->buffer_ref.buffer &&
+ 	    ps->buffer_ref.buffer->type == WESTON_BUFFER_SHM)
+ 		wl_shm_buffer_begin_access(ps->buffer_ref.buffer->shm_buffer);
+@@ -538,6 +559,15 @@ copy_to_hw_buffer(struct weston_output *output, pixman_region32_t *region)
+ 
+ 	weston_region_global_to_output(&output_region, output, &output_region);
+ 
++	if (output->down_scale != 1.0f) {
++		struct weston_matrix matrix;
++		weston_matrix_init(&matrix);
++		weston_matrix_scale(&matrix, output->down_scale,
++				    output->down_scale, 1);
++		weston_matrix_transform_region(&output_region,
++					       &matrix, &output_region);
++	}
++
+ 	pixman_image_set_clip_region32 (po->hw_buffer, &output_region);
+ 	pixman_region32_fini(&output_region);
+ 
+diff --git a/libweston/renderer-gl/gl-renderer.c b/libweston/renderer-gl/gl-renderer.c
+index 5811b4d15..3dde4fcbf 100644
+--- a/libweston/renderer-gl/gl-renderer.c
++++ b/libweston/renderer-gl/gl-renderer.c
+@@ -926,6 +926,9 @@ get_renderbuffer_window_age(struct weston_output *output)
+ 	EGLint buffer_age = 0;
+ 	EGLBoolean ret;
+ 
++	/* HACK: Disable buffer age and partial update for down-scaling */
++	if (output->down_scale != 1.0)
++		return buffer_age;
+ 	if ((egl_display_has(gr, EXTENSION_EXT_BUFFER_AGE) ||
+ 	     egl_display_has(gr, EXTENSION_KHR_PARTIAL_UPDATE)) &&
+ 	    go->egl_surface != EGL_NO_SURFACE) {
+@@ -3286,6 +3289,10 @@ gl_renderer_repaint_output(struct weston_output *output,
+ 
+ 	/* Calculate the global GL matrix */
+ 	go->output_matrix = output->matrix;
++
++	weston_matrix_scale(&go->output_matrix,
++			    output->down_scale, output->down_scale, 1);
++
+ 	weston_matrix_translate(&go->output_matrix,
+ 				-(go->area.width / 2.0),
+ 				-(go->area.height / 2.0), 0);
+diff --git a/libweston/shell-utils/shell-utils.c b/libweston/shell-utils/shell-utils.c
+index 65b373847..176d8ce10 100644
+--- a/libweston/shell-utils/shell-utils.c
++++ b/libweston/shell-utils/shell-utils.c
+@@ -43,9 +43,17 @@
+ WL_EXPORT struct weston_output *
+ weston_shell_utils_get_default_output(struct weston_compositor *compositor)
+ {
++	struct weston_output *output;
++
+ 	if (wl_list_empty(&compositor->output_list))
+ 		return NULL;
+ 
++	/* HACK: Return preferred output when available */
++	wl_list_for_each(output, &compositor->output_list, link) {
++		if (weston_output_preferred(output))
++			return output;
++	}
++
+ 	return container_of(compositor->output_list.next,
+ 			    struct weston_output, link);
+ }
+@@ -57,8 +65,15 @@ WL_EXPORT struct weston_output *
+ weston_shell_utils_get_focused_output(struct weston_compositor *compositor)
+ {
+ 	struct weston_seat *seat;
+-	struct weston_output *output = NULL;
++	struct weston_output *output;
++
++	/* HACK: Return preferred output when available */
++	wl_list_for_each(output, &compositor->output_list, link) {
++		if (weston_output_preferred(output))
++			return output;
++	}
+ 
++	output = NULL;
+ 	wl_list_for_each(seat, &compositor->seat_list, link) {
+ 		struct weston_touch *touch = weston_seat_get_touch(seat);
+ 		struct weston_pointer *pointer = weston_seat_get_pointer(seat);

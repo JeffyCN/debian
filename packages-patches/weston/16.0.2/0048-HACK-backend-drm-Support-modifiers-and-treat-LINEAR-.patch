@@ -1,0 +1,414 @@
+From a78e1754a7e4a061e5982f8909d50079d3de7194 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 6 Jan 2021 04:11:48 +0800
+Subject: [PATCH] HACK: backend-drm: Support modifiers and treat LINEAR/INVALID
+ as equivalent
+
+Add DRM format modifier support for the DRM backend (enabled via
+WESTON_ALLOW_GBM_MODIFIERS) and treat DRM_FORMAT_MOD_LINEAR and
+DRM_FORMAT_MOD_INVALID as equivalent modifiers to work around Rockchip
+BSP driver and package expectations.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ clients/simple-dmabuf-egl.c          |  5 +-
+ clients/simple-dmabuf-v4l.c          |  2 +-
+ libweston/backend-drm/drm-gbm.c      | 16 ++++++-
+ libweston/backend-drm/drm-internal.h |  3 ++
+ libweston/backend-drm/drm.c          | 70 ++++++++++++++++++++++++++++
+ libweston/backend-drm/fb.c           | 13 ++----
+ libweston/backend-drm/kms.c          |  8 +++-
+ libweston/linux-dmabuf.c             |  3 +-
+ libweston/pixel-formats.c            |  2 +-
+ libweston/pixman-renderer.c          |  6 ++-
+ libweston/renderer-gl/gl-renderer.c  | 14 ++++--
+ shared/weston-drm-fourcc.h           |  4 ++
+ 12 files changed, 122 insertions(+), 24 deletions(-)
+
+diff --git a/clients/simple-dmabuf-egl.c b/clients/simple-dmabuf-egl.c
+index 15435ca95..361586669 100644
+--- a/clients/simple-dmabuf-egl.c
++++ b/clients/simple-dmabuf-egl.c
+@@ -265,7 +265,8 @@ create_fbo_for_buffer(struct display *display, struct buffer *buffer)
+ 	attribs[atti++] = (int) buffer->offsets[plane_idx]; \
+ 	attribs[atti++] = EGL_DMA_BUF_PLANE ## plane_idx ## _PITCH_EXT; \
+ 	attribs[atti++] = (int) buffer->strides[plane_idx]; \
+-	if (display->egl.has_dma_buf_import_modifiers) { \
++	if (DRM_MOD_VALID(buffer->modifier) && \
++	    display->egl.has_dma_buf_import_modifiers) { \
+ 		attribs[atti++] = EGL_DMA_BUF_PLANE ## plane_idx ## _MODIFIER_LO_EXT; \
+ 		attribs[atti++] = buffer->modifier & 0xFFFFFFFF; \
+ 		attribs[atti++] = EGL_DMA_BUF_PLANE ## plane_idx ## _MODIFIER_HI_EXT; \
+@@ -1014,7 +1015,7 @@ dmabuf_modifiers(void *data, struct zwp_linux_dmabuf_v1 *zwp_linux_dmabuf,
+ 
+ 	d->format_supported = true;
+ 
+-	if (modifier != DRM_FORMAT_MOD_INVALID) {
++	if (DRM_MOD_VALID(modifier)) {
+ 		++d->modifiers_count;
+ 		d->modifiers = realloc(d->modifiers,
+ 				       d->modifiers_count * sizeof(*d->modifiers));
+diff --git a/clients/simple-dmabuf-v4l.c b/clients/simple-dmabuf-v4l.c
+index 8ed3a0b53..7a4aa9c36 100644
+--- a/clients/simple-dmabuf-v4l.c
++++ b/clients/simple-dmabuf-v4l.c
+@@ -912,7 +912,7 @@ dmabuf_modifier(void *data, struct zwp_linux_dmabuf_v1 *zwp_linux_dmabuf,
+ 	struct display *d = data;
+ 	uint64_t modifier = u64_from_u32s(modifier_hi, modifier_lo);
+ 
+-	if (format == d->drm_format && modifier == DRM_FORMAT_MOD_LINEAR)
++	if (format == d->drm_format && !DRM_MOD_VALID(modifier))
+ 		d->requested_format_found = true;
+ }
+ 
+diff --git a/libweston/backend-drm/drm-gbm.c b/libweston/backend-drm/drm-gbm.c
+index 7d0034b72..f1426e6a7 100644
+--- a/libweston/backend-drm/drm-gbm.c
++++ b/libweston/backend-drm/drm-gbm.c
+@@ -283,8 +283,22 @@ create_gbm_surface(struct gbm_device *gbm, struct drm_output *output)
+ 		return;
+ 	}
+ 
+-	if (!weston_drm_format_has_modifier(fmt, DRM_FORMAT_MOD_INVALID)) {
++	/* HACK: Prefer valid modifiers when fb_modifiers is enabled.
++	 * Note: modifiers pointer is reassigned to local array, but
++	 * gbm_surface_create_with_modifiers copies the data, so this is safe.
++	 */
++	if (device->fb_modifiers) {
++#define MAX_MODIFIERS 128
++		uint64_t _modifiers[MAX_MODIFIERS];
++		int i, j;
+ 		modifiers = weston_drm_format_get_modifiers(fmt, &num_modifiers);
++		for (i = 0, j = 0; i < (int)num_modifiers; i++) {
++			if (DRM_MOD_VALID(modifiers[i]) && j < MAX_MODIFIERS)
++				_modifiers[j++] = modifiers[i];
++		}
++		modifiers = _modifiers;
++		num_modifiers = j;
++
+ 		output->gbm_surface =
+ 			gbm_surface_create_with_modifiers(gbm,
+ 							  mode->width, mode->height,
+diff --git a/libweston/backend-drm/drm-internal.h b/libweston/backend-drm/drm-internal.h
+index b1775e1a0..2b7409824 100644
+--- a/libweston/backend-drm/drm-internal.h
++++ b/libweston/backend-drm/drm-internal.h
+@@ -536,6 +536,9 @@ struct drm_plane {
+ 	struct drm_color_pipeline *pipelines;
+ 
+ 	bool can_scale;
++
++	/* True if plane supports any valid (non-linear/invalid) modifiers. */
++	bool has_modifiers;
+ };
+ 
+ struct drm_plane_handle {
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index 7249f72ec..49baf9413 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -1585,6 +1585,44 @@ err:
+ 	return NULL;
+ }
+ 
++/* Check if plane supports any valid modifier (excluding INVALID and LINEAR)
++ * for a format. */
++static inline bool
++drm_plane_has_modifier(struct drm_plane *plane, uint32_t format)
++{
++	struct weston_drm_format *fmt;
++	const uint64_t *modifiers;
++	unsigned int num_modifiers, i;
++
++	fmt = weston_drm_format_array_find_format(&plane->formats, format);
++	if (!fmt)
++		return false;
++
++	modifiers = weston_drm_format_get_modifiers(fmt, &num_modifiers);
++	for (i = 0; i < num_modifiers; i++) {
++		if (DRM_MOD_VALID(modifiers[i]))
++			return true;
++	}
++
++	return false;
++}
++
++static inline bool
++drm_planes_have_modifier(struct drm_device *device)
++{
++	struct drm_plane *plane;
++
++	if (!device->fb_modifiers)
++		return false;
++
++	wl_list_for_each_reverse(plane, &device->plane_list, link) {
++		if (plane->has_modifiers)
++			return true;
++	}
++
++	return false;
++}
++
+ /**
+  * Find, or create, a special-purpose plane
+  *
+@@ -1599,7 +1637,14 @@ drm_output_find_special_plane(struct drm_device *device,
+ {
+ 	struct drm_backend *b = device->backend;
+ 	struct drm_plane *plane;
++	bool prefer_modifier =
++		device->fb_modifiers && type == WDRM_PLANE_TYPE_PRIMARY;
+ 
++	/* First try to find a plane that supports modifiers for the output
++	 * format, then fall back to any plane if not found or if modifiers
++	 * are not required.
++	 */
++retry:
+ 	wl_list_for_each(plane, &device->plane_list, link) {
+ 		struct weston_output *base;
+ 		bool found_elsewhere = false;
+@@ -1636,10 +1681,32 @@ drm_output_find_special_plane(struct drm_device *device,
+ 		    (plane->crtc_id != output->crtc->crtc_id))
+ 			continue;
+ 
++		if (prefer_modifier) {
++			uint32_t fmt = output->format ? output->format->format :
++				(output->backend->format ? output->backend->format->format :
++				 DRM_FORMAT_XRGB8888);
++
++			if (!drm_plane_has_modifier(plane, fmt)) {
++				if (!output->format &&
++				    drm_plane_has_modifier(plane, DRM_FORMAT_XBGR8888)) {
++					output->format =
++						pixel_format_get_info(DRM_FORMAT_XBGR8888);
++				} else {
++					continue;
++				}
++			}
++		}
++
+ 		plane->possible_crtcs = (1 << output->crtc->pipe);
+ 		return plane;
+ 	}
+ 
++	/* Fallback: retry without modifier preference */
++	if (prefer_modifier) {
++		prefer_modifier = false;
++		goto retry;
++	}
++
+ 	return NULL;
+ }
+ 
+@@ -4829,6 +4896,9 @@ drm_backend_create(struct weston_compositor *compositor,
+ 	}
+ 	b->drm = device;
+ 
++	if (!drm_planes_have_modifier(b->drm))
++		device->fb_modifiers = false;
++
+ 	if (config->additional_devices)
+ 		open_additional_devices(b, config->additional_devices);
+ 
+diff --git a/libweston/backend-drm/fb.c b/libweston/backend-drm/fb.c
+index 81df21d97..a1392c12f 100644
+--- a/libweston/backend-drm/fb.c
++++ b/libweston/backend-drm/fb.c
+@@ -245,7 +245,7 @@ drm_fb_addfb(struct drm_device *device, struct drm_fb *fb)
+ 
+ 	/* If we have a modifier set, we must only use the WithModifiers
+ 	 * entrypoint; we cannot import it through legacy ioctls. */
+-	if (device->fb_modifiers && fb->modifier != DRM_FORMAT_MOD_INVALID) {
++	if (device->fb_modifiers && DRM_MOD_VALID(fb->modifier)) {
+ 		/* KMS demands that if a modifier is set, it must be the same
+ 		 * for all planes. */
+ 		for (i = 0; i < ARRAY_LENGTH(mods) && fb->handles[i]; i++)
+@@ -428,6 +428,7 @@ drm_fb_get_from_dmabuf_attributes(struct dmabuf_attributes *attributes,
+ 		.modifier = attributes->modifier,
+ 	};
+ 
++#if 0
+ 	/* We should not import to KMS a buffer that has been allocated using no
+ 	 * modifiers. Usually drivers use linear layouts to allocate with no
+ 	 * modifiers, but this is not a rule. The driver could use, for
+@@ -441,6 +442,7 @@ drm_fb_get_from_dmabuf_attributes(struct dmabuf_attributes *attributes,
+ 				FAILURE_REASONS_DMABUF_MODIFIER_INVALID;
+ 		return NULL;
+ 	}
++#endif
+ 
+ 	/* XXX: TODO:
+ 	 *
+@@ -696,14 +698,7 @@ drm_fb_compatible_with_plane(struct drm_fb *fb, struct drm_plane *plane,
+ 	fmt = weston_drm_format_array_find_format(&plane->formats,
+ 						  fb->format->format);
+ 	if (fmt) {
+-		/* We never try to promote a dmabuf with DRM_FORMAT_MOD_INVALID
+-		 * to a KMS plane (see drm_fb_get_from_dmabuf() for more details).
+-		 * So if fb->modifier == DRM_FORMAT_MOD_INVALID, we are sure
+-		 * that this is for the legacy GBM import path, in which a
+-		 * wl_drm is being used for scanout. Mesa is the only user we
+-		 * care in this case (even though recent versions are also using
+-		 * dmabufs), and it should know better what works or not. */
+-		if (fb->modifier == DRM_FORMAT_MOD_INVALID)
++		if (!DRM_MOD_VALID(fb->modifier))
+ 			return true;
+ 
+ 		if (weston_drm_format_has_modifier(fmt, fb->modifier))
+diff --git a/libweston/backend-drm/kms.c b/libweston/backend-drm/kms.c
+index 8d801d8e7..d6e4bcef3 100644
+--- a/libweston/backend-drm/kms.c
++++ b/libweston/backend-drm/kms.c
+@@ -36,6 +36,7 @@
+ 
+ #include <libweston/libweston.h>
+ #include <libweston/backend-drm.h>
++#include <libweston/linux-dmabuf.h>
+ #include "shared/helpers.h"
+ #include "shared/string-helpers.h"
+ #include "shared/weston-assert.h"
+@@ -822,6 +823,8 @@ drm_plane_populate_formats(struct drm_plane *plane, const drmModePlane *kplane,
+ 		if (ret < 0)
+ 			goto out;
+ 
++		if (DRM_MOD_VALID(drm_iter.mod))
++			plane->has_modifiers = true;
+ 	}
+ 
+ out:
+@@ -838,6 +841,9 @@ fallback:
+ 		ret = weston_drm_format_add_modifier(fmt, DRM_FORMAT_MOD_INVALID);
+ 		if (ret < 0)
+ 			return -1;
++		ret = weston_drm_format_add_modifier(fmt, DRM_FORMAT_MOD_LINEAR);
++		if (ret < 0)
++			return -1;
+ 	}
+ 	return 0;
+ }
+@@ -2721,7 +2727,7 @@ init_kms_caps(struct drm_device *device)
+ #endif
+ 	}
+ 
+-	if (!getenv("WESTON_DISABLE_GBM_MODIFIERS")) {
++	if (getenv("WESTON_ALLOW_GBM_MODIFIERS")) {
+ 		ret = drmGetCap(device->kms_device->fd, DRM_CAP_ADDFB2_MODIFIERS, &cap);
+ 		if (ret == 0)
+ 			device->fb_modifiers = cap;
+diff --git a/libweston/linux-dmabuf.c b/libweston/linux-dmabuf.c
+index 75b2944d0..9f22b62af 100644
+--- a/libweston/linux-dmabuf.c
++++ b/libweston/linux-dmabuf.c
+@@ -1073,8 +1073,7 @@ bind_linux_dmabuf(struct wl_client *client,
+ 								  fmt->format,
+ 								  modifier_hi,
+ 								  modifier_lo);
+-			} else if (modifiers[i] == DRM_FORMAT_MOD_LINEAR ||
+-				   modifiers[i] == DRM_FORMAT_MOD_INVALID) {
++			} else if (!DRM_MOD_VALID(modifiers[i])) {
+ 				zwp_linux_dmabuf_v1_send_format(resource,
+ 								fmt->format);
+ 			}
+diff --git a/libweston/pixel-formats.c b/libweston/pixel-formats.c
+index 871315da2..7d4039655 100644
+--- a/libweston/pixel-formats.c
++++ b/libweston/pixel-formats.c
+@@ -1142,7 +1142,7 @@ pixel_format_get_modifier(uint64_t modifier)
+ 		return mod_str;
+ 	}
+ 
+-	if (modifier == DRM_FORMAT_MOD_LINEAR) {
++	if (!DRM_MOD_VALID(modifier)) {
+ 		str_printf(&mod_str, "%s (0x%llx)", modifier_name,
+ 			   (unsigned long long) modifier);
+ 		free(modifier_name);
+diff --git a/libweston/pixman-renderer.c b/libweston/pixman-renderer.c
+index 2f79b25de..8d6dac30a 100644
+--- a/libweston/pixman-renderer.c
++++ b/libweston/pixman-renderer.c
+@@ -750,8 +750,7 @@ pixman_renderer_prepare_dmabuf(struct linux_dmabuf_buffer *dmabuf)
+ 	int i;
+ 
+ 	/* Only support linear or implicit modifiers */
+-	if (attributes->modifier != DRM_FORMAT_MOD_INVALID &&
+-	    attributes->modifier != DRM_FORMAT_MOD_LINEAR)
++	if (DRM_MOD_VALID(attributes->modifier))
+ 		return false;
+ 
+ 	/* reject all flags we do not recognize or handle */
+@@ -1344,6 +1343,9 @@ populate_supported_dmabuf_formats(struct weston_compositor *ec,
+ 		ret = weston_drm_format_add_modifier(fmt, DRM_FORMAT_MOD_INVALID);
+ 		if (ret < 0)
+ 			goto out;
++		ret = weston_drm_format_add_modifier(fmt, DRM_FORMAT_MOD_LINEAR);
++		if (ret < 0)
++			goto out;
+ 	}
+ 
+ out:
+diff --git a/libweston/renderer-gl/gl-renderer.c b/libweston/renderer-gl/gl-renderer.c
+index b20a90494..3390b29f7 100644
+--- a/libweston/renderer-gl/gl-renderer.c
++++ b/libweston/renderer-gl/gl-renderer.c
+@@ -3922,7 +3922,7 @@ import_simple_dmabuf(struct gl_renderer *gr,
+ 	attribs[atti++] = EGL_IMAGE_PRESERVED_KHR;
+ 	attribs[atti++] = EGL_TRUE;
+ 
+-	if (attributes->modifier != DRM_FORMAT_MOD_INVALID) {
++	if (DRM_MOD_VALID(attributes->modifier)) {
+ 		if (!egl_display_has(gr, EXTENSION_EXT_IMAGE_DMA_BUF_IMPORT_MODIFIERS))
+ 			return NULL;
+ 		has_modifier = true;
+@@ -4391,7 +4391,7 @@ gl_renderer_import_dmabuf(struct weston_compositor *ec,
+ 	assert(egl_display_has(gr, EXTENSION_EXT_IMAGE_DMA_BUF_IMPORT));
+ 
+ 	/* return if EGL doesn't support import modifiers */
+-	if (dmabuf->attributes.modifier != DRM_FORMAT_MOD_INVALID)
++	if (DRM_MOD_VALID(dmabuf->attributes.modifier))
+ 		if (!egl_display_has(gr, EXTENSION_EXT_IMAGE_DMA_BUF_IMPORT_MODIFIERS))
+ 			return false;
+ 
+@@ -4460,12 +4460,16 @@ populate_supported_dmabuf_formats(struct weston_compositor *ec,
+ 			goto out;
+ 		}
+ 
+-		/* Always add DRM_FORMAT_MOD_INVALID, as EGL implementations
+-		 * support implicit modifiers. */
++		/* Always add DRM_FORMAT_MOD_INVALID and DRM_FORMAT_MOD_LINEAR,
++		 * as EGL implementations support implicit/linear modifiers. */
+ 		ret = weston_drm_format_add_modifier(fmt, DRM_FORMAT_MOD_INVALID);
+ 		if (ret < 0)
+ 			goto out;
+ 
++		ret = weston_drm_format_add_modifier(fmt, DRM_FORMAT_MOD_LINEAR);
++		if (ret < 0)
++			goto out;
++
+ 		gl_renderer_query_dmabuf_modifiers(ec, formats[i],
+ 						   &modifiers, &num_modifiers);
+ 		if (num_modifiers == 0)
+@@ -4473,7 +4477,7 @@ populate_supported_dmabuf_formats(struct weston_compositor *ec,
+ 
+ 		for (j = 0; j < num_modifiers; j++) {
+ 			/* Skip MOD_INVALID, as it has already been added. */
+-			if (modifiers[j] == DRM_FORMAT_MOD_INVALID)
++			if (!DRM_MOD_VALID(modifiers[j]))
+ 				continue;
+ 			ret = weston_drm_format_add_modifier(fmt, modifiers[j]);
+ 			if (ret < 0) {
+diff --git a/shared/weston-drm-fourcc.h b/shared/weston-drm-fourcc.h
+index 286886f6d..f1edf831d 100644
+--- a/shared/weston-drm-fourcc.h
++++ b/shared/weston-drm-fourcc.h
+@@ -30,6 +30,10 @@
+ 
+ #include <drm_fourcc.h>
+ 
++/* Check if modifier is neither LINEAR nor INVALID (i.e., a "real" modifier) */
++#define DRM_MOD_VALID(mod) \
++	((mod) != DRM_FORMAT_MOD_LINEAR && (mod) != DRM_FORMAT_MOD_INVALID)
++
+ /* The kernel header drm_fourcc.h defines the DRM formats below.  We duplicate
+  * some of the definitions here so that building Weston won't require
+  * bleeding-edge kernel headers.

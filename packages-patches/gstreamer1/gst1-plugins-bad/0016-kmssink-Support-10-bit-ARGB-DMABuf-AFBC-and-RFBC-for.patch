@@ -1,0 +1,555 @@
+From b8c23c229d3c733fe9961cbd1ebb2846cffc7882 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:35:37 +0800
+Subject: [PATCH] kmssink: Support 10-bit, ARGB, DMABuf, AFBC, and RFBC formats
+
+Add 10-bit (NV12_10LE40, NV16_10LE40), ARGB/ABGR fourccs, AFBC and RFBC
+compressed format support via dma-drm caps and drmModeAddFB2WithModifiers,
+fix 10-bit dumb buffer geometry, advertise memory:DMABuf raw caps when
+prime import is supported, track last_drm_modifier cleanly without
+hijacking GstVideoFlags, and handle FBC drain safely without self-ref
+deadlock.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ sys/kms/gstkmsallocator.c |  59 +++++++++++++++++-
+ sys/kms/gstkmssink.c      | 123 +++++++++++++++++++++++++++++++++-----
+ sys/kms/gstkmssink.h      |   1 +
+ sys/kms/gstkmsutils.c     |   8 +++
+ sys/kms/gstkmsutils.h     |  86 ++++++++++++++++++++++++++
+ 5 files changed, 260 insertions(+), 17 deletions(-)
+
+diff --git a/sys/kms/gstkmsallocator.c b/sys/kms/gstkmsallocator.c
+index 15a5c8d..b0774b7 100644
+--- a/sys/kms/gstkmsallocator.c
++++ b/sys/kms/gstkmsallocator.c
+@@ -116,6 +116,14 @@ gst_kms_allocator_memory_create (GstKMSAllocator * allocator,
+   if (!pitch)
+     goto done;
+ 
++  /* For the complex 10-bit packed formats (4 pixels in 5 bytes) the kms
++   * driver computes the dumb buffer pitch from a flat bits-per-pixel
++   * estimate, which disagrees with the format's real stride; keep the
++   * GST geometry so buffers and video metas stay consistent (the dumb
++   * buffer is large enough, the ioctl over-allocates). */
++  if (GST_VIDEO_FORMAT_INFO_IS_COMPLEX (vinfo->finfo))
++    goto done;
++
+   h = GST_VIDEO_INFO_HEIGHT (vinfo);
+   for (i = 0; i < num_planes; i++) {
+     guint32 stride;
+@@ -352,7 +360,7 @@ gst_kms_allocator_add_fb (GstKMSAllocator * alloc, GstKMSMemory * kmsmem,
+     gsize in_offsets[GST_VIDEO_MAX_PLANES], GstVideoInfo * vinfo,
+     guint64 modifier, guint32 bo_handles[4])
+ {
+-  gint i, ret;
++  gint i, ret = -1;
+   gint num_planes = GST_VIDEO_INFO_N_PLANES (vinfo);
+   guint32 w, h, fmt;
+   guint32 pitches[4] = { 0, };
+@@ -373,6 +381,49 @@ gst_kms_allocator_add_fb (GstKMSAllocator * alloc, GstKMSMemory * kmsmem,
+   GST_DEBUG_OBJECT (alloc, "bo handles: %d, %d, %d, %d", bo_handles[0],
+       bo_handles[1], bo_handles[2], bo_handles[3]);
+ 
++  if (modifier == DRM_AFBC_MODIFIER || modifier == DRM_RFBC_MODIFIER ||
++      GST_VIDEO_INFO_IS_AFBC (vinfo) || GST_VIDEO_INFO_IS_RFBC (vinfo)) {
++    guint64 modifiers[4] = { 0 };
++    guint64 fbc_mod = (modifier == DRM_AFBC_MODIFIER || modifier == DRM_RFBC_MODIFIER)
++        ? modifier
++        : (GST_VIDEO_INFO_IS_AFBC (vinfo) ? DRM_AFBC_MODIFIER : DRM_RFBC_MODIFIER);
++
++    for (i = 0; i < num_planes; i++)
++      modifiers[i] = fbc_mod;
++
++    if (fmt == DRM_FORMAT_NV12 || fmt == DRM_FORMAT_NV15 ||
++        fmt == DRM_FORMAT_NV16) {
++      /* The newer kernel might use new formats instead */
++      guint32 _handles[4] = { bo_handles[0], 0, };
++      guint32 _pitches[4] = { pitches[0], 0, };
++      guint32 _offsets[4] = { offsets[0], 0, };
++      guint64 _modifiers[4] = { modifiers[0], 0, };
++      guint32 _fmt;
++
++      if (fmt == DRM_FORMAT_NV12) {
++        _fmt = DRM_FORMAT_YUV420_8BIT;
++        /* The bpp of YUV420_8BIT is 12 */
++        _pitches[0] *= 1.5;
++      } else if (fmt == DRM_FORMAT_NV15) {
++        _fmt = DRM_FORMAT_YUV420_10BIT;
++        /* The bpp of YUV420_10BIT is 15 */
++        _pitches[0] *= 1.5;
++      } else {
++        _fmt = DRM_FORMAT_YUYV;
++        /* The bpp of YUYV (FBC) is 16 */
++        _pitches[0] *= 2;
++      }
++
++      ret = drmModeAddFB2WithModifiers (alloc->priv->fd, w, h, _fmt, _handles,
++          _pitches, _offsets, _modifiers, &kmsmem->fb_id,
++          DRM_MODE_FB_MODIFIERS);
++      if (!ret)
++        return TRUE;
++    }
++
++    modifier = modifiers[0];
++  }
++
+   if (modifier != DRM_FORMAT_MOD_LINEAR) {
+     guint64 modifiers[4];
+ 
+@@ -386,8 +437,12 @@ gst_kms_allocator_add_fb (GstKMSAllocator * alloc, GstKMSMemory * kmsmem,
+   } else {
+     ret = drmModeAddFB2 (alloc->priv->fd, w, h, fmt, bo_handles, pitches,
+         offsets, &kmsmem->fb_id, 0);
+-  }
+ 
++    /* HACK: Fallback to legacy NV12_10 fourcc for older Rockchip kernels */
++    if (ret && fmt == DRM_FORMAT_NV15)
++      ret = drmModeAddFB2 (alloc->priv->fd, w, h, DRM_FORMAT_NV12_10,
++          bo_handles, pitches, offsets, &kmsmem->fb_id, 0);
++  }
+   if (ret) {
+     GST_ERROR_OBJECT (alloc, "Failed to bind to framebuffer: %s (%d)",
+         g_strerror (errno), errno);
+diff --git a/sys/kms/gstkmssink.c b/sys/kms/gstkmssink.c
+index 36cc607..eac1b28 100644
+--- a/sys/kms/gstkmssink.c
++++ b/sys/kms/gstkmssink.c
+@@ -47,6 +47,8 @@
+ #include "config.h"
+ #endif
+ 
++#include <drm_fourcc.h>
++
+ #include <gst/video/video.h>
+ #include <gst/video/videooverlay.h>
+ #include <gst/video/video-color.h>
+@@ -55,7 +57,6 @@
+ #include <drm.h>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+-#include <drm_fourcc.h>
+ #include <string.h>
+ #include <math.h>
+ #include <stdio.h>
+@@ -1239,6 +1240,32 @@ out:
+   return ret;
+ }
+ 
++/* FBC single-planar fourccs have no GstVideoFormat equivalent; map them
++ * to the format their buffers actually carry, using the same translation
++ * as gst_kms_allocator_add_fb(). */
++static GstVideoFormat
++video_format_from_drm_with_fbc (guint32 fourcc, guint64 modifier)
++{
++  GstVideoFormat format;
++
++  if (fourcc == DRM_FORMAT_YUYV &&
++      (modifier == DRM_AFBC_MODIFIER || modifier == DRM_RFBC_MODIFIER)) {
++    /* gst_kms_allocator_add_fb() scans AFBC/RFBC NV16 out as YUYV */
++    return GST_VIDEO_FORMAT_NV16;
++  }
++
++  format = gst_video_format_from_drm (fourcc);
++
++  if (format == GST_VIDEO_FORMAT_UNKNOWN) {
++    if (fourcc == DRM_FORMAT_YUV420_8BIT)
++      format = GST_VIDEO_FORMAT_NV12;
++    else if (fourcc == DRM_FORMAT_YUV420_10BIT)
++      format = GST_VIDEO_FORMAT_NV12_10LE40;
++  }
++
++  return format;
++}
++
+ static GstCaps *
+ create_dma_drm_caps (GstKMSSink * self, guint32 fourcc, GArray * formats,
+     GArray * modifiers, drmModeModeInfo * mode, drmModeRes * res)
+@@ -1252,15 +1279,27 @@ create_dma_drm_caps (GstKMSSink * self, guint32 fourcc, GArray * formats,
+   drm_formats = g_ptr_array_new ();
+ 
+   for (i = 0; i < formats->len; i++) {
++    guint64 mod;
++
+     if (fourcc != g_array_index (formats, guint32, i))
+       continue;
+ 
+-    /* Skip the unrecognized fourcc. */
+-    if (gst_video_dma_drm_fourcc_to_format (fourcc) == GST_VIDEO_FORMAT_UNKNOWN)
++    mod = g_array_index (modifiers, guint64, i);
++    if (mod != DRM_FORMAT_MOD_LINEAR && mod != DRM_AFBC_MODIFIER &&
++        mod != DRM_RFBC_MODIFIER)
++      /* Only advertise modifiers set_caps can actually display;
++       * anything else would be rejected at negotiation. */
+       continue;
+ 
+-    /* Skip the unrecognized fourcc by ourself. */
+-    if (gst_video_format_from_drm (fourcc) == GST_VIDEO_FORMAT_UNKNOWN)
++    /* Skip the unrecognized fourcc, except the FBC single-planar ones
++     * that video_format_from_drm_with_fbc() translates. */
++    if (gst_video_dma_drm_fourcc_to_format (fourcc) == GST_VIDEO_FORMAT_UNKNOWN
++        && video_format_from_drm_with_fbc (fourcc, mod)
++            == GST_VIDEO_FORMAT_UNKNOWN)
++      continue;
++    if (gst_video_format_from_drm (fourcc) == GST_VIDEO_FORMAT_UNKNOWN
++        && video_format_from_drm_with_fbc (fourcc, mod)
++            == GST_VIDEO_FORMAT_UNKNOWN)
+       continue;
+ 
+     drm_fmt = gst_video_dma_drm_fourcc_to_string (fourcc,
+@@ -1319,14 +1358,22 @@ create_dma_drm_caps (GstKMSSink * self, guint32 fourcc, GArray * formats,
+ }
+ 
+ static GstCaps *
+-create_raw_caps (GstKMSSink * self, guint32 fourcc, GArray * formats,
+-    GArray * modifiers, drmModeModeInfo * mode, drmModeRes * res)
++create_raw_caps (GstKMSSink * self, guint32 fourcc, drmModePlane * plane,
++    drmModeModeInfo * mode, drmModeRes * res)
+ {
+   GstVideoFormat fmt;
+   const gchar *format;
+   GstCaps *caps = NULL;
+ 
+-  fmt = gst_video_format_from_drm (fourcc);
++  if (fourcc == DRM_FORMAT_YUV420_8BIT)
++    fmt = GST_VIDEO_FORMAT_NV12;
++  else if (fourcc == DRM_FORMAT_YUV420_10BIT)
++    fmt = GST_VIDEO_FORMAT_NV12_10LE40;
++  else if (fourcc == DRM_FORMAT_NV20)
++    fmt = GST_VIDEO_FORMAT_NV16_10LE40;
++  else
++    fmt = gst_video_format_from_drm (fourcc);
++
+   if (fmt == GST_VIDEO_FORMAT_UNKNOWN) {
+     GST_INFO_OBJECT (self, "ignoring format %" GST_FOURCC_FORMAT,
+         GST_FOURCC_ARGS (fourcc));
+@@ -1349,6 +1396,18 @@ create_raw_caps (GstKMSSink * self, guint32 fourcc, GArray * formats,
+         "framerate", GST_TYPE_FRACTION_RANGE, 0, 1, G_MAXINT, 1, NULL);
+   }
+ 
++  /* Advertise the dmabuf variant explicitly when prime import is supported,
++   * so strict caps algebra can intersect us without system-memory subset
++   * relaxation. */
++  if (self->has_prime_import) {
++    GstCaps *tmp = gst_caps_copy (caps);
++    gst_caps_set_features_simple (tmp,
++        gst_caps_features_from_string (GST_CAPS_FEATURE_MEMORY_DMABUF));
++    gst_caps_append (caps, tmp);
++  }
++
++  /* Compressed buffers are only described by the standard dma-drm caps
++   * that create_dma_drm_caps() builds from the plane's modifiers. */
+   return caps;
+ }
+ 
+@@ -1388,8 +1447,7 @@ ensure_allowed_caps (GstKMSSink * self, drmModeConnector * conn,
+       mode = &conn->modes[i];
+ 
+     for (j = 0; j < plane->count_formats; j++) {
+-      raw_caps = create_raw_caps (self, plane->formats[j], all_formats,
+-          all_modifiers, mode, res);
++      raw_caps = create_raw_caps (self, plane->formats[j], plane, mode, res);
+       dma_caps = create_dma_drm_caps (self, plane->formats[j], all_formats,
+           all_modifiers, mode, res);
+ 
+@@ -1855,6 +1913,7 @@ gst_kms_sink_stop (GstBaseSink * bsink)
+   gst_video_mastering_display_info_init (&self->hdr_minfo);
+   gst_video_content_light_level_init (&self->hdr_cll);
+   self->buffer_id = 0;
++  self->last_drm_modifier = DRM_FORMAT_MOD_LINEAR;
+ 
+   gst_buffer_replace (&self->last_buffer, NULL);
+   gst_caps_replace (&self->allowed_caps, NULL);
+@@ -2076,7 +2135,9 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
+     self->vinfo_drm = vinfo_drm;
+ 
+     /* Convert the dma to traditional video info */
+-    video_format = gst_video_format_from_drm (vinfo_drm.drm_fourcc);
++    video_format =
++        video_format_from_drm_with_fbc (vinfo_drm.drm_fourcc,
++        vinfo_drm.drm_modifier);
+     if (video_format == GST_VIDEO_FORMAT_UNKNOWN)
+       goto invalid_format;
+ 
+@@ -2092,6 +2153,13 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
+     for (i = 0; i < GST_VIDEO_MAX_PLANES; i++)
+       vinfo.offset[i] = tmp_info.offset[i];
+     vinfo.size = tmp_info.size;
++
++    if (vinfo_drm.drm_modifier != DRM_AFBC_MODIFIER &&
++        vinfo_drm.drm_modifier != DRM_RFBC_MODIFIER &&
++        vinfo_drm.drm_modifier != DRM_FORMAT_MOD_LINEAR)
++      /* Reject modifiers this sink cannot display; treating them as
++       * linear would scan out compressed bytes as raw pixels. */
++      goto invalid_format;
+   } else {
+     if (!gst_video_info_from_caps (&vinfo, caps))
+       goto invalid_format;
+@@ -2103,6 +2171,7 @@ gst_kms_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
+     self->vinfo_drm.vinfo = vinfo;
+     self->vinfo_drm.drm_modifier = DRM_FORMAT_MOD_LINEAR;
+   }
++
+   self->vinfo = vinfo;
+ 
+   if (!gst_kms_sink_calculate_display_ratio (self, &vinfo,
+@@ -2479,13 +2548,19 @@ activate_pool_failed:
+ 
+ static GstBuffer *
+ gst_kms_sink_copy_to_dumb_buffer (GstKMSSink * self, GstVideoInfo * vinfo,
+-    GstBuffer * inbuf)
++    guint64 drm_modifier, GstBuffer * inbuf)
+ {
+   GstFlowReturn ret;
+   GstVideoFrame inframe, outframe;
+   gboolean success;
+   GstBuffer *buf = NULL;
+ 
++  if (drm_modifier == DRM_AFBC_MODIFIER || drm_modifier == DRM_RFBC_MODIFIER ||
++      GST_VIDEO_INFO_IS_AFBC (vinfo) || GST_VIDEO_INFO_IS_RFBC (vinfo)) {
++    GST_ERROR_OBJECT (self, "unable to copy FBC");
++    return NULL;
++  }
++
+   if (!ensure_internal_pool (self, vinfo, inbuf))
+     goto bail;
+ 
+@@ -2555,7 +2630,8 @@ gst_kms_sink_get_input_buffer (GstKMSSink * self, GstBuffer * inbuf)
+     goto done;
+ 
+   GST_CAT_INFO_OBJECT (CAT_PERFORMANCE, self, "frame copy");
+-  buf = gst_kms_sink_copy_to_dumb_buffer (self, &self->vinfo, inbuf);
++  buf = gst_kms_sink_copy_to_dumb_buffer (self, &self->vinfo,
++      self->vinfo_drm.drm_modifier, inbuf);
+ 
+ done:
+   /* Copy all the non-memory related metas, this way CropMeta will be
+@@ -2577,6 +2653,7 @@ gst_kms_sink_show_frame (GstVideoSink * vsink, GstBuffer * buf)
+   GstVideoCropMeta *crop;
+   GstVideoRectangle src = { 0, };
+   gint video_width, video_height, dar_w, dar_h;
++  guint64 cur_modifier;
+   gboolean fullscreen;
+   GstVideoRectangle dst = { 0, };
+   GstVideoRectangle result;
+@@ -2589,11 +2666,13 @@ gst_kms_sink_show_frame (GstVideoSink * vsink, GstBuffer * buf)
+   if (buf) {
+     buffer = gst_kms_sink_get_input_buffer (self, buf);
+     vinfo = &self->vinfo;
++    cur_modifier = self->vinfo_drm.drm_modifier;
+     src.w = GST_VIDEO_SINK_WIDTH (self);
+     src.h = GST_VIDEO_SINK_HEIGHT (self);
+   } else if (self->last_buffer) {
+     buffer = gst_buffer_ref (self->last_buffer);
+     vinfo = &self->last_vinfo;
++    cur_modifier = self->last_drm_modifier;
+     src.w = self->last_width;
+     src.h = self->last_height;
+   }
+@@ -2690,6 +2769,11 @@ retry_set_plane:
+   /* Send the HDR infoframes if appropriate */
+   gst_kms_push_hdr_infoframe (self, FALSE);
+ 
++  if (cur_modifier != DRM_FORMAT_MOD_LINEAR &&
++      cur_modifier != DRM_FORMAT_MOD_INVALID)
++    /* The FBC's width should align to 4 */
++    src.w &= ~3;
++
+   /* to make sure it can be shown when driver doesn't support scaling */
+   if (!self->can_scale) {
+     if (result.x >= 0 && result.x + result.w > (gint) self->hdisplay)
+@@ -2744,6 +2828,7 @@ sync_frame:
+     self->last_width = GST_VIDEO_SINK_WIDTH (self);
+     self->last_height = GST_VIDEO_SINK_HEIGHT (self);
+     self->last_vinfo = self->vinfo;
++    self->last_drm_modifier = self->vinfo_drm.drm_modifier;
+   }
+ 
+   if (self->tmp_kmsmem && self->plane_id == self->primary_plane_id)
+@@ -2811,12 +2896,19 @@ gst_kms_sink_drain (GstKMSSink * self)
+     GST_DEBUG_OBJECT (self, "draining");
+ 
+     dumb_buf = gst_kms_sink_copy_to_dumb_buffer (self, &self->last_vinfo,
+-        parent_meta->buffer);
++        self->last_drm_modifier, parent_meta->buffer);
++
+     last_buf = self->last_buffer;
+     self->last_buffer = dumb_buf;
+ 
+     gst_kms_allocator_clear_cache (self->allocator);
+-    gst_kms_sink_show_frame (GST_VIDEO_SINK (self), NULL);
++    if (self->last_buffer) {
++      gst_kms_sink_show_frame (GST_VIDEO_SINK (self), NULL);
++    } else if (self->fd >= 0 && self->plane_id > 0 &&
++        self->plane_id != self->primary_plane_id) {
++      drmModeSetPlane (self->fd, self->plane_id, self->crtc_id, 0, 0,
++          0, 0, 0, 0, 0, 0, 0, 0);
++    }
+     gst_buffer_unref (last_buf);
+   }
+ }
+@@ -3072,6 +3164,7 @@ gst_kms_sink_init (GstKMSSink * sink)
+   sink->poll = gst_poll_new (TRUE);
+   gst_video_info_init (&sink->vinfo);
+   gst_video_info_dma_drm_init (&sink->vinfo_drm);
++  sink->last_drm_modifier = DRM_FORMAT_MOD_LINEAR;
+   sink->skip_vsync = FALSE;
+ 
+   if (gst_kms_env_is_true ("KMSSINK_IGNORE_ASPECT"))
+diff --git a/sys/kms/gstkmssink.h b/sys/kms/gstkmssink.h
+index aeabd9b..f0d6291 100644
+--- a/sys/kms/gstkmssink.h
++++ b/sys/kms/gstkmssink.h
+@@ -89,6 +89,7 @@ struct _GstKMSSink {
+   GstBufferPool *pool;
+   GstAllocator *allocator;
+   GstVideoInfo last_vinfo;
++  guint64 last_drm_modifier;
+   guint last_width;
+   guint last_height;
+   GstBuffer *last_buffer;
+diff --git a/sys/kms/gstkmsutils.c b/sys/kms/gstkmsutils.c
+index bb2145f..52ff9d9 100644
+--- a/sys/kms/gstkmsutils.c
++++ b/sys/kms/gstkmsutils.c
+@@ -46,6 +46,8 @@ static const struct
+   /* 32bits/p RGB with Alpha */
+   DEF_FMT (ARGB8888, BGRA),
+   DEF_FMT (ABGR8888, RGBA),
++  DEF_FMT (BGRA8888, ARGB),
++  DEF_FMT (RGBA8888, ABGR),
+ 
+   /* 16bits/c YUV 4:2:0 */
+   DEF_FMT (P016, P016_LE),
+@@ -69,6 +71,7 @@ static const struct
+   DEF_FMT (YUV422, Y42B),
+   DEF_FMT (NV61, NV61),
+   DEF_FMT (NV16, NV16),
++  DEF_FMT (NV20, NV16_10LE40),
+   DEF_FMT (UYVY, UYVY),
+   DEF_FMT (YVYU, YVYU),
+   DEF_FMT (YUYV, YUY2),
+@@ -131,6 +134,8 @@ gst_drm_bpp_from_drm (guint32 drmfmt)
+       break;
+     case DRM_FORMAT_NV15:
+     case DRM_FORMAT_P010:
++    case DRM_FORMAT_NV12_10:
++    case DRM_FORMAT_NV20:
+       bpp = 10;
+       break;
+     case DRM_FORMAT_UYVY:
+@@ -163,6 +168,8 @@ gst_drm_height_from_drm (guint32 drmfmt, guint32 height)
+     case DRM_FORMAT_YVU420:
+     case DRM_FORMAT_YUV422:
+     case DRM_FORMAT_NV12:
++    case DRM_FORMAT_NV12_10:
++    case DRM_FORMAT_NV15:
+     case DRM_FORMAT_NV21:
+     case DRM_FORMAT_P010:
+     case DRM_FORMAT_P016:
+@@ -170,6 +177,7 @@ gst_drm_height_from_drm (guint32 drmfmt, guint32 height)
+       break;
+     case DRM_FORMAT_NV16:
+     case DRM_FORMAT_NV61:
++    case DRM_FORMAT_NV20:
+       ret = height * 2;
+       break;
+     case DRM_FORMAT_NV24:
+diff --git a/sys/kms/gstkmsutils.h b/sys/kms/gstkmsutils.h
+index 6570070..14bc263 100644
+--- a/sys/kms/gstkmsutils.h
++++ b/sys/kms/gstkmsutils.h
+@@ -30,6 +30,92 @@
+ 
+ G_BEGIN_DECLS
+ 
++#ifndef DRM_FORMAT_NV12_10
++#define DRM_FORMAT_NV12_10 fourcc_code('N', 'A', '1', '2')
++#endif
++
++#ifndef DRM_FORMAT_NV15
++#define DRM_FORMAT_NV15 fourcc_code('N', 'V', '1', '5')
++#endif
++
++#ifndef DRM_FORMAT_NV20
++#define DRM_FORMAT_NV20 fourcc_code('N', 'V', '2', '0')
++#endif
++
++#ifndef DRM_FORMAT_YUV420_8BIT
++#define DRM_FORMAT_YUV420_8BIT fourcc_code('Y', 'U', '0', '8')
++#endif
++
++#ifndef DRM_FORMAT_YUV420_10BIT
++#define DRM_FORMAT_YUV420_10BIT fourcc_code('Y', 'U', '1', '0')
++#endif
++
++#ifndef DRM_FORMAT_MOD_VENDOR_ARM
++#define DRM_FORMAT_MOD_VENDOR_ARM 0x08
++#endif
++
++#ifndef DRM_FORMAT_MOD_ARM_AFBC
++#define DRM_FORMAT_MOD_ARM_AFBC(__afbc_mode) fourcc_mod_code(ARM, __afbc_mode)
++#endif
++
++#ifndef AFBC_FORMAT_MOD_BLOCK_SIZE_16x16
++#define AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 (1ULL)
++#endif
++
++#ifndef AFBC_FORMAT_MOD_SPARSE
++#define AFBC_FORMAT_MOD_SPARSE (((__u64)1) << 6)
++#endif
++
++#define DRM_AFBC_MODIFIER \
++  (DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_SPARSE) | \
++   DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16))
++
++#ifndef GST_VIDEO_FLAG_ARM_AFBC
++#define GST_VIDEO_FLAG_ARM_AFBC (1UL << 31)
++#define GST_VIDEO_INFO_SET_AFBC(i) \
++  GST_VIDEO_INFO_FLAG_SET (i, GST_VIDEO_FLAG_ARM_AFBC)
++#define GST_VIDEO_INFO_IS_AFBC(i) \
++  GST_VIDEO_INFO_FLAG_IS_SET (i, GST_VIDEO_FLAG_ARM_AFBC)
++#endif
++
++#ifndef DRM_FORMAT_MOD_VENDOR_ROCKCHIP
++#define DRM_FORMAT_MOD_VENDOR_ROCKCHIP 0x0b
++#endif
++
++#ifndef DRM_FORMAT_MOD_ROCKCHIP_TYPE_SHIFT
++#define DRM_FORMAT_MOD_ROCKCHIP_TYPE_SHIFT  52
++#endif
++
++#ifndef DRM_FORMAT_MOD_ROCKCHIP_TYPE_RFBC
++#define DRM_FORMAT_MOD_ROCKCHIP_TYPE_RFBC 0x1
++#endif
++
++#ifndef ROCKCHIP_RFBC_BLOCK_SIZE_64x4
++#define ROCKCHIP_RFBC_BLOCK_SIZE_64x4   (1ULL)
++#endif
++
++#ifndef DRM_FORMAT_MOD_ROCKCHIP_CODE
++#define DRM_FORMAT_MOD_ROCKCHIP_CODE(__type, __val) \
++  fourcc_mod_code(ROCKCHIP, ((__u64)(__type) << DRM_FORMAT_MOD_ROCKCHIP_TYPE_SHIFT) | \
++      ((__val) & 0x000fffffffffffffULL))
++#endif
++
++#ifndef DRM_FORMAT_MOD_ROCKCHIP_RFBC
++#define DRM_FORMAT_MOD_ROCKCHIP_RFBC(mode) \
++  DRM_FORMAT_MOD_ROCKCHIP_CODE(DRM_FORMAT_MOD_ROCKCHIP_TYPE_RFBC, mode)
++#endif
++
++#define DRM_RFBC_MODIFIER \
++  DRM_FORMAT_MOD_ROCKCHIP_RFBC(ROCKCHIP_RFBC_BLOCK_SIZE_64x4)
++
++#ifndef GST_VIDEO_FLAG_RFBC
++#define GST_VIDEO_FLAG_RFBC (1UL << 30)
++#define GST_VIDEO_INFO_SET_RFBC(i) \
++  GST_VIDEO_INFO_FLAG_SET (i, GST_VIDEO_FLAG_RFBC)
++#define GST_VIDEO_INFO_IS_RFBC(i) \
++  GST_VIDEO_INFO_FLAG_IS_SET (i, GST_VIDEO_FLAG_RFBC)
++#endif
++
+ GstVideoFormat gst_video_format_from_drm (guint32 drmfmt);
+ guint32        gst_drm_format_from_video (GstVideoFormat fmt);
+ guint32        gst_drm_bpp_from_drm (guint32 drmfmt);

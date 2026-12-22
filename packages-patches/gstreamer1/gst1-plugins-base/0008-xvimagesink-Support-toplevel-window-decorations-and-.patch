@@ -1,0 +1,326 @@
+From beefa895710aae336bab701416c15cbd12de2529 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:34:42 +0800
+Subject: [PATCH] xvimagesink: Support toplevel window decorations and
+ render-rectangle position
+
+Add a boolean "decorations" property (default TRUE) to control Motif WM
+window decorations (guarded by flow_lock), and apply render-rectangle
+position and size for internal toplevel X11 windows.
+
+Zero-initialize XSizeHints and clamp/guard width and height > 0 before
+XCreateSimpleWindow() and XMoveResizeWindow() to avoid X11 BadValue.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ sys/xvimage/xvcontext.c        | 27 +++++++++++++++---
+ sys/xvimage/xvcontext.h        |  5 +++-
+ sys/xvimage/xvimageallocator.c | 52 +++++++++++++++++++++++-----------
+ sys/xvimage/xvimagesink.c      | 41 ++++++++++++++++++++++++---
+ sys/xvimage/xvimagesink.h      |  2 ++
+ 5 files changed, 102 insertions(+), 25 deletions(-)
+
+diff --git a/sys/xvimage/xvcontext.c b/sys/xvimage/xvcontext.c
+index cd1d300..982f9fa 100644
+--- a/sys/xvimage/xvcontext.c
++++ b/sys/xvimage/xvcontext.c
+@@ -1022,18 +1022,24 @@ gst_xv_touchdevice_free (GstXvTouchDevice * device)
+ #endif
+ 
+ GstXWindow *
+-gst_xvcontext_create_xwindow (GstXvContext * context, gint width, gint height)
++gst_xvcontext_create_xwindow (GstXvContext * context, gint x, gint y,
++    gint width, gint height, gboolean position, gboolean decorations)
+ {
+   GstXWindow *window;
+   Atom wm_delete;
+   Atom hints_atom = None;
++  XSizeHints hints = { 0 };
+ 
+   g_return_val_if_fail (GST_IS_XVCONTEXT (context), NULL);
+ 
++  width = MAX (width, 1);
++  height = MAX (height, 1);
++
+   window = g_new0 (GstXWindow, 1);
+ 
+   window->context = gst_xvcontext_ref (context);
+-  window->render_rect.x = window->render_rect.y = 0;
++  window->render_rect.x = x;
++  window->render_rect.y = y;
+   window->render_rect.w = width;
+   window->render_rect.h = height;
+   window->have_render_rect = FALSE;
+@@ -1052,7 +1058,19 @@ gst_xvcontext_create_xwindow (GstXvContext * context, gint width, gint height)
+   g_mutex_lock (&context->lock);
+ 
+   window->win = XCreateSimpleWindow (context->disp,
+-      context->root, 0, 0, width, height, 0, 0, context->black);
++      context->root, x, y, width, height, 0, 0, context->black);
++
++  /* Apply size hints */
++  hints.flags = USSize;
++
++  if (position)
++    hints.flags |= USPosition;
++
++  hints.x = x;
++  hints.y = y;
++  hints.width = width;
++  hints.height = height;
++  XSetWMNormalHints (context->disp, window->win, &hints);
+ 
+   /* We have to do that to prevent X from redrawing the background on
+    * ConfigureNotify. This takes away flickering of video when resizing. */
+@@ -1072,7 +1090,7 @@ gst_xvcontext_create_xwindow (GstXvContext * context, gint width, gint height)
+     hints = g_malloc0 (sizeof (MotifWmHints));
+ 
+     hints->flags |= MWM_HINTS_DECORATIONS;
+-    hints->decorations = 1 << 0;
++    hints->decorations = decorations ? 1 << 0 : 0;
+ 
+     XChangeProperty (context->disp, window->win,
+         hints_atom, hints_atom, 32, PropModeReplace,
+@@ -1351,6 +1369,7 @@ gst_xwindow_update_geometry (GstXWindow * window)
+     window->render_rect.x = window->render_rect.y = 0;
+     window->render_rect.w = attr.width;
+     window->render_rect.h = attr.height;
++    window->have_render_rect = FALSE;
+   }
+ 
+   g_mutex_unlock (&context->lock);
+diff --git a/sys/xvimage/xvcontext.h b/sys/xvimage/xvcontext.h
+index 916acbc..afd5137 100644
+--- a/sys/xvimage/xvcontext.h
++++ b/sys/xvimage/xvcontext.h
+@@ -285,7 +285,10 @@ struct _GstXvTouchDevice {
+ G_END_DECLS
+ 
+ GstXWindow *   gst_xvcontext_create_xwindow     (GstXvContext * context,
+-                                                 gint width, gint height);
++                                                 gint x, gint y,
++                                                 gint width, gint height,
++                                                 gboolean position,
++                                                 gboolean decorations);
+ GstXWindow *   gst_xvcontext_create_xwindow_from_xid (GstXvContext * context, XID xid);
+ 
+ void           gst_xwindow_destroy              (GstXWindow * window);
+diff --git a/sys/xvimage/xvimageallocator.c b/sys/xvimage/xvimageallocator.c
+index 2107d30..fc26062 100644
+--- a/sys/xvimage/xvimageallocator.c
++++ b/sys/xvimage/xvimageallocator.c
+@@ -590,46 +590,48 @@ xattach_failed:
+ 
+ /* We are called with the x_lock taken */
+ static void
+-gst_xwindow_draw_borders (GstXWindow * window, GstVideoRectangle * rect)
++gst_xwindow_draw_borders (GstXWindow * window, GstVideoRectangle * render_rect,
++    GstVideoRectangle * video_rect)
+ {
+   gint t1, t2;
+   GstXvContext *context;
+ 
+   g_return_if_fail (window != NULL);
+-  g_return_if_fail (rect != NULL);
++  g_return_if_fail (render_rect != NULL);
++  g_return_if_fail (video_rect != NULL);
+ 
+   context = window->context;
+ 
+   XSetForeground (context->disp, window->gc, context->black);
+ 
+   /* Left border */
+-  if (rect->x > window->render_rect.x) {
++  if (video_rect->x > render_rect->x) {
+     XFillRectangle (context->disp, window->win, window->gc,
+-        window->render_rect.x, window->render_rect.y,
+-        rect->x - window->render_rect.x, window->render_rect.h);
++        render_rect->x, render_rect->y,
++        video_rect->x - render_rect->x, render_rect->h);
+   }
+ 
+   /* Right border */
+-  t1 = rect->x + rect->w;
+-  t2 = window->render_rect.x + window->render_rect.w;
++  t1 = video_rect->x + video_rect->w;
++  t2 = render_rect->x + render_rect->w;
+   if (t1 < t2) {
+     XFillRectangle (context->disp, window->win, window->gc,
+-        t1, window->render_rect.y, t2 - t1, window->render_rect.h);
++        t1, render_rect->y, t2 - t1, render_rect->h);
+   }
+ 
+   /* Top border */
+-  if (rect->y > window->render_rect.y) {
++  if (video_rect->y > render_rect->y) {
+     XFillRectangle (context->disp, window->win, window->gc,
+-        window->render_rect.x, window->render_rect.y,
+-        window->render_rect.w, rect->y - window->render_rect.y);
++        render_rect->x, render_rect->y,
++        render_rect->w, video_rect->y - render_rect->y);
+   }
+ 
+   /* Bottom border */
+-  t1 = rect->y + rect->h;
+-  t2 = window->render_rect.y + window->render_rect.h;
++  t1 = video_rect->y + video_rect->h;
++  t2 = render_rect->y + render_rect->h;
+   if (t1 < t2) {
+     XFillRectangle (context->disp, window->win, window->gc,
+-        window->render_rect.x, t1, window->render_rect.w, t2 - t1);
++        render_rect->x, t1, render_rect->w, t2 - t1);
+   }
+ }
+ 
+@@ -639,15 +641,33 @@ gst_xvimage_memory_render (GstXvImageMemory * mem, GstVideoRectangle * src_crop,
+ {
+   GstXvContext *context;
+   XvImage *xvimage;
++  GstVideoRectangle render_rect;
+ 
+   context = window->context;
+ 
+   g_mutex_lock (&context->lock);
+   xvimage = gst_xvimage_memory_get_xvimage (mem);
+ 
+-  if (draw_border) {
+-    gst_xwindow_draw_borders (window, dst_crop);
++  render_rect = window->render_rect;
++  if (window->internal) {
++    if (window->have_render_rect) {
++      if (window->render_rect.w > 0 && window->render_rect.h > 0) {
++        XMoveResizeWindow (context->disp, window->win,
++            window->render_rect.x, window->render_rect.y,
++            window->render_rect.w, window->render_rect.h);
++      }
++      window->render_rect.x = window->render_rect.y = 0;
++      window->have_render_rect = FALSE;
++    }
++
++    dst_crop->x -= render_rect.x;
++    dst_crop->y -= render_rect.y;
++    render_rect.x = render_rect.y = 0;
+   }
++
++  if (draw_border)
++    gst_xwindow_draw_borders (window, &render_rect, dst_crop);
++
+ #ifdef HAVE_XSHM
+   if (context->use_xshm) {
+     GST_LOG ("XvShmPutImage with image %dx%d and window %dx%d, from xvimage %p",
+diff --git a/sys/xvimage/xvimagesink.c b/sys/xvimage/xvimagesink.c
+index 4e1f6e8..b303686 100644
+--- a/sys/xvimage/xvimagesink.c
++++ b/sys/xvimage/xvimagesink.c
+@@ -200,6 +200,7 @@ enum
+   PROP_DRAW_BORDERS,
+   PROP_WINDOW_WIDTH,
+   PROP_WINDOW_HEIGHT,
++  PROP_DECORATIONS,
+   PROP_LAST
+ };
+ 
+@@ -555,7 +556,7 @@ gst_xv_image_sink_xwindow_set_title (GstXvImageSink * xvimagesink,
+ /* This function handles a GstXWindow creation
+  * The width and height are the actual pixel size on the display */
+ static GstXWindow *
+-gst_xv_image_sink_xwindow_new (GstXvImageSink * xvimagesink,
++gst_xv_image_sink_xwindow_new (GstXvImageSink * xvimagesink, gint x, gint y,
+     gint width, gint height)
+ {
+   GstXWindow *xwindow = NULL;
+@@ -565,7 +566,8 @@ gst_xv_image_sink_xwindow_new (GstXvImageSink * xvimagesink,
+ 
+   context = xvimagesink->context;
+ 
+-  xwindow = gst_xvcontext_create_xwindow (context, width, height);
++  xwindow = gst_xvcontext_create_xwindow (context, x, y, width, height,
++      xvimagesink->pending_render_rect, xvimagesink->decorations);
+ 
+   /* set application name as a title */
+   gst_xv_image_sink_xwindow_set_title (xvimagesink, xwindow, NULL);
+@@ -1155,9 +1157,23 @@ gst_xv_image_sink_setcaps (GstBaseSink * bsink, GstCaps * caps)
+   if (!xvimagesink->xwindow_id) {
+     GST_WARNING_OBJECT (xvimagesink, "overlay window not ready");
+   } else if (!xvimagesink->xwindow) {
++    gint x, y, w, h;
++
++    if (xvimagesink->pending_render_rect) {
++      x = xvimagesink->render_rect.x;
++      y = xvimagesink->render_rect.y;
++      w = xvimagesink->render_rect.w > 0 ? xvimagesink->render_rect.w :
++          GST_VIDEO_SINK_WIDTH (xvimagesink);
++      h = xvimagesink->render_rect.h > 0 ? xvimagesink->render_rect.h :
++          GST_VIDEO_SINK_HEIGHT (xvimagesink);
++    } else {
++      x = y = 0;
++      w = GST_VIDEO_SINK_WIDTH (xvimagesink);
++      h = GST_VIDEO_SINK_HEIGHT (xvimagesink);
++    }
++
+     xvimagesink->xwindow = gst_xv_image_sink_xwindow_new (xvimagesink,
+-        GST_VIDEO_SINK_WIDTH (xvimagesink),
+-        GST_VIDEO_SINK_HEIGHT (xvimagesink));
++        x, y, w, h);
+   }
+ 
+   if (xvimagesink->pending_render_rect && xvimagesink->xwindow) {
+@@ -2061,6 +2077,11 @@ gst_xv_image_sink_set_property (GObject * object, guint prop_id,
+     case PROP_DRAW_BORDERS:
+       xvimagesink->draw_borders = g_value_get_boolean (value);
+       break;
++    case PROP_DECORATIONS:
++      g_mutex_lock (&xvimagesink->flow_lock);
++      xvimagesink->decorations = g_value_get_boolean (value);
++      g_mutex_unlock (&xvimagesink->flow_lock);
++      break;
+     default:
+       if (!gst_video_overlay_set_property (object, PROP_LAST, prop_id, value))
+         G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+@@ -2151,6 +2172,11 @@ gst_xv_image_sink_get_property (GObject * object, guint prop_id,
+       else
+         g_value_set_uint64 (value, 0);
+       break;
++    case PROP_DECORATIONS:
++      g_mutex_lock (&xvimagesink->flow_lock);
++      g_value_set_boolean (value, xvimagesink->decorations);
++      g_mutex_unlock (&xvimagesink->flow_lock);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -2314,6 +2340,8 @@ gst_xv_image_sink_init (GstXvImageSink * xvimagesink)
+ 
+   /* HACK: Use a non-zero initial ID to detect overlay mode */
+   xvimagesink->xwindow_id = -1;
++
++  xvimagesink->decorations = TRUE;
+ }
+ 
+ static void
+@@ -2450,6 +2478,11 @@ gst_xv_image_sink_class_init (GstXvImageSinkClass * klass)
+           "Height of the window", 0, G_MAXUINT64, 0,
+           G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+ 
++  g_object_class_install_property (gobject_class, PROP_DECORATIONS,
++      g_param_spec_boolean ("decorations", "decorations",
++          "Allow window decorations", TRUE,
++          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
++
+   gobject_class->finalize = gst_xv_image_sink_finalize;
+ 
+   gst_element_class_set_static_metadata (gstelement_class,
+diff --git a/sys/xvimage/xvimagesink.h b/sys/xvimage/xvimagesink.h
+index 2395484..181d637 100644
+--- a/sys/xvimage/xvimagesink.h
++++ b/sys/xvimage/xvimagesink.h
+@@ -126,6 +126,8 @@ struct _GstXvImageSink
+   GstVideoRectangle render_rect;
+ 
+   guintptr xwindow_id;
++
++  gboolean decorations;
+ };
+ 
+ struct _GstXvImageSinkClass

@@ -1,0 +1,800 @@
+From db8bd995ce5a0481d2964cd1f202b9456e3cb4d2 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 31 Mar 2026 09:09:28 +0800
+Subject: [PATCH] compositor: Support output mirroring with fit/stretch modes
+
+Add output mirroring support configurable via WESTON_OUTPUT_MIRROR
+environment variable. Legacy WESTON_DRM_MIRROR is also supported.
+
+Align scaled mirror damage geometry after output-pixel region normalization.
+Use fully covered output pixels for opaque occlusion on scaled mirrors.
+
+Derive the opaque rounding from a shared matrix_transform_rect() core with
+explicit outward/inward rounding modes, exposed as
+weston_matrix_transform_rect_inward(), and call the inward helper directly
+at the mirror opaque call site instead of a private static wrapper.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+Signed-off-by: Weiye Chen <weiye.chen@rock-chips.com>
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ desktop-shell/shell.c                 |   5 +
+ frontend/main.c                       |  30 ++-
+ include/libweston/libweston.h         |  23 ++
+ libweston/backend-drm/state-propose.c |   4 +-
+ libweston/compositor.c                | 318 +++++++++++++++++++++++---
+ libweston/libweston-internal.h        |   3 +
+ libweston/pixman-renderer.c           |  26 +++
+ libweston/renderer-gl/gl-renderer.c   |  67 +++++-
+ 8 files changed, 434 insertions(+), 42 deletions(-)
+
+diff --git a/desktop-shell/shell.c b/desktop-shell/shell.c
+index 1389161be..d3d7f1a32 100644
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -4502,6 +4502,11 @@ handle_output_resized(struct wl_listener *listener, void *data)
+ 	struct weston_output *output = (struct weston_output *)data;
+ 	struct shell_output *sh_output = weston_output_get_shell_private(output);
+ 
++	/* Reposition views when output changes to keep them visible */
++	if (!shell->disallow_output_changed_move) {
++		shell_for_each_layer(shell, shell_output_changed_move_layer, NULL);
++	}
++
+ 	handle_output_resized_shsurfs(shell);
+ 
+ 	shell_resize_surface_to_output(shell, sh_output->background_surface, output);
+diff --git a/frontend/main.c b/frontend/main.c
+index 5f4501d4f..175d28293 100644
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -2688,12 +2688,17 @@ wet_head_tracker_create(struct wet_compositor *compositor,
+ static void
+ weston_output_lazy_align(struct weston_output *output)
+ {
+-	struct weston_compositor *c;
++	struct weston_compositor *c = output->compositor;
+ 	struct weston_output *peer;
+ 	int next_x = 0;
+ 
++	/* Disable layout arrangement in mirror mode */
++	if (c->output_mirror) {
++		output->pos.c = weston_coord(0, 0);
++		return;
++	}
++
+ 	/* Put this output to the right of the most recently enabled output */
+-	c = output->compositor;
+ 	if (!wl_list_empty(&c->output_list)) {
+ 		peer = container_of(c->output_list.prev,
+ 				    struct weston_output, link);
+@@ -3879,7 +3884,6 @@ drm_heads_changed(struct wl_listener *listener, void *arg)
+ 	if (drm_process_layoutputs(wet) < 0)
+ 		wet->init_failed = true;
+ 
+-	/* Move the primary output to the front of the list */
+ 	if (wet->drm_primary_head) {
+ 		struct weston_output *output;
+ 		output = weston_head_get_output(wet->drm_primary_head);
+@@ -5603,6 +5607,26 @@ wet_main(int argc, char *argv[], const struct weston_testsuite_data *test_data)
+ 			wet.compositor->output_flow = WESTON_OUTPUT_FLOW_SAME_AS;
+ 	}
+ 
++	wet.compositor->output_mirror = WESTON_OUTPUT_MIRROR_NONE;
++
++	/* TODO: Drop this legacy env */
++	if (getenv("WESTON_DRM_MIRROR")) {
++		if (getenv("WESTON_DRM_KEEP_RATIO"))
++			wet.compositor->output_mirror = WESTON_OUTPUT_MIRROR_FIT;
++		else
++			wet.compositor->output_mirror =
++				WESTON_OUTPUT_MIRROR_STRETCH;
++	}
++
++	buf = getenv("WESTON_OUTPUT_MIRROR");
++	if (buf) {
++		if (!strcmp(buf, "fit"))
++			wet.compositor->output_mirror = WESTON_OUTPUT_MIRROR_FIT;
++		else if (!strcmp(buf, "stretch"))
++			wet.compositor->output_mirror =
++				WESTON_OUTPUT_MIRROR_STRETCH;
++	}
++
+ 	protocol_scope =
+ 		weston_log_ctx_add_log_scope(log_ctx, "proto",
+ 					     "Wayland protocol dump for all clients.\n",
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index a88c4e394..9eb14cbac 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -630,6 +630,12 @@ struct weston_output {
+ 
+ 	/* Display freeze deadline */
+ 	struct timespec freeze_until;
++
++	/* True if this output is mirroring the primary */
++	bool mirroring;
++
++	/* Needs full buffer clear */
++	bool full_clear_needed;
+ };
+ 
+ enum weston_pointer_motion_mask {
+@@ -1478,6 +1484,13 @@ enum weston_output_flow {
+ 	WESTON_OUTPUT_FLOW_SAME_AS,
+ };
+ 
++/* Mirroring modes: none, fit, stretch */
++enum weston_output_mirror {
++	WESTON_OUTPUT_MIRROR_NONE,
++	WESTON_OUTPUT_MIRROR_FIT,
++	WESTON_OUTPUT_MIRROR_STRETCH,
++};
++
+ /** Main object, container-like structure which aggregates all other objects.
+  *
+  * \ingroup compositor
+@@ -1673,6 +1686,13 @@ struct weston_compositor {
+ 	uint64_t internal_id_counter;
+ 
+ 	enum weston_output_flow output_flow;
++
++	/* Current mirror mode */
++	enum weston_output_mirror output_mirror;
++
++	/* Primary output dimensions for mirrors */
++	int32_t mirror_width;
++	int32_t mirror_height;
+ };
+ 
+ struct weston_solid_buffer_values {
+@@ -3042,6 +3062,9 @@ weston_touch_device_bind_output(struct weston_touch_device *touch_device,
+ void
+ weston_compositor_reflow_outputs(struct weston_compositor *compositor);
+ 
++void
++weston_output_set_primary(struct weston_output *output);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+diff --git a/libweston/backend-drm/state-propose.c b/libweston/backend-drm/state-propose.c
+index 2f93ed5bc..4fdaae7e3 100644
+--- a/libweston/backend-drm/state-propose.c
++++ b/libweston/backend-drm/state-propose.c
+@@ -1705,7 +1705,9 @@ drm_assign_planes(struct weston_output *output_base)
+ 	}
+ 
+ 	if (!state && !device->disable_client_buffer_scanout &&
+-	    !output_base->disable_planes && !output->is_virtual && b->gbm) {
++	    !output_base->disable_planes && !output->is_virtual && b->gbm &&
++	    !output_base->mirroring &&
++	    !(device->recovery_status == DRM_RECOVERY_SCHEDULED)) {
+ 		drm_debug(b, "\t[repaint] trying planes-only build state\n");
+ 		mode = DRM_OUTPUT_PROPOSE_STATE_PLANES_ONLY;
+ 		state = drm_output_propose_state(output_base, pending_state, mode);
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 3476dff1f..000381ea3 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -1261,19 +1261,34 @@ weston_coord_global_clamp_for_output(struct weston_coord_global pos,
+ 	return clamped_pos;
+ }
+ 
+-WL_EXPORT pixman_box32_t
+-weston_matrix_transform_rect(struct weston_matrix *matrix,
+-			     pixman_box32_t rect)
++/* Rounding direction when converting a transformed rectangle back to
++ * integer pixel coordinates.
++ *
++ * OUTWARD keeps every pixel the transformed rectangle touches, so the
++ * result is never smaller than the exact transformed shape. INWARD drops
++ * the pixels that are only partially covered, so the result is never
++ * larger than the exact transformed shape.
++ */
++enum matrix_rect_rounding {
++	MATRIX_RECT_ROUND_OUTWARD,
++	MATRIX_RECT_ROUND_INWARD,
++};
++
++/* Transform a rectangle by a matrix and return the bounding box of the
++ * transformed corners.
++ *
++ * since pixman regions are defined by two corners we have to be careful
++ * with rotations that aren't multiples of 90. We need to take all four
++ * corners of the region and rotate them, then construct the largest
++ * possible two corner rectangle from the result.
++ */
++static pixman_box32_t
++matrix_transform_rect(struct weston_matrix *matrix, pixman_box32_t rect,
++		      enum matrix_rect_rounding rounding)
+ {
+ 	int i;
+-	pixman_box32_t out;
+-
+-	/* since pixman regions are defined by two corners we have
+-	 * to be careful with rotations that aren't multiples of 90.
+-	 * We need to take all four corners of the region and rotate
+-	 * them, then construct the largest possible two corner
+-	 * rectangle from the result.
+-	 */
++	double x1 = INFINITY, y1 = INFINITY;
++	double x2 = -INFINITY, y2 = -INFINITY;
+ 	struct weston_coord corners[4] = {
+ 		weston_coord(rect.x1, rect.y1),
+ 		weston_coord(rect.x2, rect.y1),
+@@ -1281,25 +1296,52 @@ weston_matrix_transform_rect(struct weston_matrix *matrix,
+ 		weston_coord(rect.x2, rect.y2),
+ 	};
+ 
+-	for (i = 0; i < 4; i++)
+-		corners[i] = weston_matrix_transform_coord(matrix, corners[i]);
++	for (i = 0; i < 4; i++) {
++		struct weston_coord c =
++			weston_matrix_transform_coord(matrix, corners[i]);
+ 
+-	out.x1 = floor(corners[0].x);
+-	out.y1 = floor(corners[0].y);
+-	out.x2 = ceil(corners[0].x);
+-	out.y2 = ceil(corners[0].y);
++		if (c.x < x1)
++			x1 = c.x;
++		if (c.y < y1)
++			y1 = c.y;
++		if (c.x > x2)
++			x2 = c.x;
++		if (c.y > y2)
++			y2 = c.y;
++	}
+ 
+-	for (i = 1; i < 4; i++) {
+-		if (floor(corners[i].x) < out.x1)
+-			out.x1 = floor(corners[i].x);
+-		if (floor(corners[i].y) < out.y1)
+-			out.y1 = floor(corners[i].y);
+-		if (ceil(corners[i].x) > out.x2)
+-			out.x2 = ceil(corners[i].x);
+-		if (ceil(corners[i].y) > out.y2)
+-			out.y2 = ceil(corners[i].y);
++	if (rounding == MATRIX_RECT_ROUND_INWARD) {
++		return (pixman_box32_t) {
++			.x1 = ceil(x1), .y1 = ceil(y1),
++			.x2 = floor(x2), .y2 = floor(y2),
++		};
+ 	}
+-	return out;
++
++	return (pixman_box32_t) {
++		.x1 = floor(x1), .y1 = floor(y1),
++		.x2 = ceil(x2), .y2 = ceil(y2),
++	};
++}
++
++WL_EXPORT pixman_box32_t
++weston_matrix_transform_rect(struct weston_matrix *matrix,
++			     pixman_box32_t rect)
++{
++	return matrix_transform_rect(matrix, rect, MATRIX_RECT_ROUND_OUTWARD);
++}
++
++/* Like weston_matrix_transform_rect(), but only returns the pixels that
++ * are fully covered by the transformed rectangle.
++ *
++ * Use this when the result must not claim coverage of pixels that are
++ * only partially covered, e.g. when deriving an opaque region that is
++ * used to skip repainting of the nodes below.
++ */
++pixman_box32_t
++weston_matrix_transform_rect_inward(struct weston_matrix *matrix,
++				    pixman_box32_t rect)
++{
++	return matrix_transform_rect(matrix, rect, MATRIX_RECT_ROUND_INWARD);
+ }
+ 
+ /** Transform a region by a matrix
+@@ -3524,6 +3566,59 @@ out:
+ 	surface->flow.id = 0;
+ }
+ 
++static void
++paint_node_add_opaque(struct weston_paint_node *pnode,
++		      pixman_region32_t *opaque, pixman_region32_t *region)
++{
++	struct weston_output *output = pnode->output;
++	struct weston_matrix linear;
++	pixman_box32_t *rects;
++	pixman_region32_t safe;
++	int i, nrects;
++
++	if (!output->compositor->output_mirror || !output->mirroring ||
++	    wl_list_empty(&output->compositor->output_list) ||
++	    output == container_of(output->compositor->output_list.next,
++				   struct weston_output, link)) {
++		pixman_region32_union(opaque, opaque, region);
++		return;
++	}
++
++	linear = output->matrix;
++	linear.M.col[3].el[0] = 0;
++	linear.M.col[3].el[1] = 0;
++	if (!weston_matrix_needs_filtering(&linear)) {
++		pixman_region32_union(opaque, opaque, region);
++		return;
++	}
++
++	/* Only use fully covered output pixels to hide lower nodes. Round the
++	 * inverse inward as well: an integer global region must never claim
++	 * coverage outside those pixels. Do not change the surface geometry.
++	 *
++	 * Mirror matrices contain named rotations/flips and scaling, so round
++	 * inward to the whole integer coordinates inside the transformed
++	 * rectangle.
++	 */
++	pixman_region32_init(&safe);
++	rects = pixman_region32_rectangles(region, &nrects);
++	for (i = 0; i < nrects; i++) {
++		pixman_box32_t r =
++			weston_matrix_transform_rect_inward(&output->matrix, rects[i]);
++
++		if (r.x2 <= r.x1 || r.y2 <= r.y1)
++			continue;
++		r = weston_matrix_transform_rect_inward(&output->inverse_matrix, r);
++		if (r.x2 <= r.x1 || r.y2 <= r.y1)
++			continue;
++		pixman_region32_union_rect(&safe, &safe, r.x1, r.y1,
++					  r.x2 - r.x1, r.y2 - r.y1);
++	}
++	pixman_region32_intersect(&safe, &safe, region);
++	pixman_region32_union(opaque, opaque, &safe);
++	pixman_region32_fini(&safe);
++}
++
+ static void
+ paint_node_update_visible(struct weston_paint_node *pnode,
+ 			  pixman_region32_t *opaque)
+@@ -3543,9 +3638,9 @@ paint_node_update_visible(struct weston_paint_node *pnode,
+ 				 opaque);
+ 
+ 	if (pnode->is_fully_opaque)
+-		pixman_region32_union(opaque, opaque, &pnode->visible);
++		paint_node_add_opaque(pnode, opaque, &pnode->visible);
+ 	else if (pnode->alpha == 1.0)
+-		pixman_region32_union(opaque, opaque, &view->transform.opaque);
++		paint_node_add_opaque(pnode, opaque, &view->transform.opaque);
+ 
+ 	/* This might not be the only paint node that contributes to this
+ 	 * surface's visibility on this output, but since we can only end up
+@@ -7809,6 +7904,9 @@ weston_compositor_reflow_outputs(struct weston_compositor *compositor)
+ 		pos.c = weston_coord(next_x, next_y);
+ 		weston_output_set_position(output, pos);
+ 
++		if (compositor->output_mirror)
++			continue;
++
+ 		if (compositor->output_flow == WESTON_OUTPUT_FLOW_HORIZONTAL)
+ 			next_x += output->width;
+ 		else if (compositor->output_flow == WESTON_OUTPUT_FLOW_VERTICAL)
+@@ -7848,6 +7946,79 @@ weston_region_global_to_output(pixman_region32_t *dst,
+ 	weston_matrix_transform_region(dst, &output->matrix, src);
+ }
+ 
++static bool
++weston_output_is_primary(struct weston_output *output)
++{
++	if (wl_list_empty(&output->compositor->output_list))
++		return true;
++
++	return output == container_of(output->compositor->output_list.next,
++				      struct weston_output, link);
++}
++
++static void
++weston_output_init_matrix(struct weston_output *output)
++{
++	struct weston_compositor *compositor = output->compositor;
++	uint32_t x, y, src_w, src_h, dst_w, dst_h;
++	float scale_x, scale_y;
++
++	if (!compositor->output_mirror ||
++	    weston_output_is_primary(output)) {
++		weston_matrix_init_transform(&output->matrix, output->transform,
++					     output->pos.c.x, output->pos.c.y,
++					     output->width, output->height,
++					     output->current_scale);
++		return;
++	}
++
++	assert(output->pos.c.x == 0);
++	assert(output->pos.c.y == 0);
++
++	weston_matrix_init_transform(&output->matrix, output->transform,
++				     output->pos.c.x, output->pos.c.y,
++				     output->width, output->height, 1);
++
++	/* Mirror output: calculate scaling based on mode (fit/stretch) */
++
++	switch (output->transform) {
++	case WL_OUTPUT_TRANSFORM_90:
++	case WL_OUTPUT_TRANSFORM_270:
++	case WL_OUTPUT_TRANSFORM_FLIPPED_90:
++	case WL_OUTPUT_TRANSFORM_FLIPPED_270:
++		src_w = output->height;
++		src_h = output->width;
++		break;
++	default:
++		src_w = output->width;
++		src_h = output->height;
++		break;
++	}
++
++	x = y = 0;
++	dst_w = output->current_mode->width;
++	dst_h = output->current_mode->height;
++
++	if (compositor->output_mirror == WESTON_OUTPUT_MIRROR_FIT) {
++		float src_ratio = (float) src_w / src_h;
++		float dst_ratio = (float) dst_w / dst_h;
++
++		if (src_ratio > dst_ratio) {
++			y = (dst_h - dst_w / src_ratio) / 2;
++			dst_h -= y * 2;
++		} else {
++			x = (dst_w - dst_h * src_ratio) / 2;
++			dst_w -= x * 2;
++		}
++	}
++
++	scale_x = (float)dst_w / src_w;
++	scale_y = (float)dst_h / src_h;
++
++	weston_matrix_scale(&output->matrix, scale_x, scale_y, 1);
++	weston_matrix_translate(&output->matrix, x, y, 0);
++}
++
+ WESTON_EXPORT_FOR_TESTS void
+ weston_output_update_matrix(struct weston_output *output)
+ {
+@@ -7855,17 +8026,47 @@ weston_output_update_matrix(struct weston_output *output)
+ 
+ 	weston_output_dirty_paint_nodes(output);
+ 
+-	weston_matrix_init_transform(&output->matrix, output->transform,
+-				     output->pos.c.x, output->pos.c.y,
+-				     output->width, output->height,
+-				     output->current_scale);
++	weston_output_init_matrix(output);
+ 
+ 	weston_matrix_invert(&output->inverse_matrix, &output->matrix);
+ }
+ 
++static void
++weston_compositor_update_mirrors(struct weston_compositor *compositor,
++				 struct weston_output *primary)
++{
++	struct weston_output *output;
++
++	if (!compositor->output_mirror)
++		return;
++
++	assert(primary);
++
++	if (compositor->mirror_width == primary->width &&
++	    compositor->mirror_height == primary->height)
++		return;
++
++	/* Primary updates global dimensions and triggers mirror updates */
++	compositor->mirror_width = primary->width;
++	compositor->mirror_height = primary->height;
++
++	weston_log("Primary output '%s' changed to %dx%d\n",
++		   primary->name, primary->width, primary->height);
++
++	/* Update all outputs when primary changes */
++	wl_list_for_each(output, &compositor->output_list, link) {
++		if (output->destroying || output->mirror_of ||
++		    output == primary)
++			continue;
++
++		weston_mode_switch_finish(output, true, false);
++	}
++}
++
+ static void
+ weston_output_transform_scale_init(struct weston_output *output, uint32_t transform, uint32_t scale)
+ {
++	struct weston_compositor *compositor = output->compositor;
+ 	int32_t old_width = output->width;
+ 	int32_t old_height = output->height;
+ 
+@@ -7878,6 +8079,29 @@ weston_output_transform_scale_init(struct weston_output *output, uint32_t transf
+ 					output->current_mode->height,
+ 					transform, scale);
+ 
++	if (compositor->output_mirror) {
++		if (weston_output_is_primary(output)) {
++			weston_compositor_update_mirrors(compositor, output);
++		} else {
++			output->mirroring = true;
++
++			/* Mirror outputs use primary's dimensions */
++			if (output->width != compositor->mirror_width ||
++			    output->height != compositor->mirror_height) {
++				output->width = compositor->mirror_width;
++				output->height = compositor->mirror_height;
++				output->full_clear_needed = true;
++
++				weston_log("Mirror output '%s' changed to %dx%d\n",
++					   output->name, output->width,
++					   output->height);
++			}
++
++			assert(output->width);
++			assert(output->height);
++		}
++	}
++
+ 	/* Notify resized signal when effective output size changes */
+ 	if (output->enabled &&
+ 	    (output->width != old_width || output->height != old_height))
+@@ -7910,6 +8134,13 @@ weston_output_set_position(struct weston_output *output,
+ 	struct wl_resource *resource;
+ 	int ver;
+ 
++	if (output->compositor->output_mirror &&
++	    (pos.c.x != 0 || pos.c.y != 0)) {
++		weston_log("Output %s reset to (0,0) for mirror mode\n",
++			   output->name);
++		pos.c.x = pos.c.y = 0;
++	}
++
+ 	output->pos.c.x = (int)output->pos.c.x;
+ 	output->pos.c.y = (int)output->pos.c.y;
+ 
+@@ -11872,11 +12103,32 @@ weston_output_set_primary(struct weston_output *output)
+ {
+ 	struct weston_compositor *compositor = output->compositor;
+ 
++	if (!output->enabled || output->destroying)
++		return;
++
++	if (!wl_list_empty(&compositor->output_list) &&
++	    wl_container_of(compositor->output_list.next,
++			    (struct weston_output *)NULL, link) == output &&
++	    !output->mirroring)
++		return;
++
+ 	/* Move the primary output to the front of the list */
+ 	wl_list_remove(&output->link);
+ 	wl_list_insert(&compositor->output_list, &output->link);
+ 
+ 	weston_log("Output '%s' is primary\n", output->name);
+ 
++	if (output->mirroring) {
++		output->mirroring = false;
++		weston_mode_switch_finish(output, true, false);
++		wl_signal_emit(&compositor->output_resized_signal, output);
++	} else if (compositor->output_mirror) {
++		/* Force mirror refresh when switching primary between
++		 * equal-sized outputs so demoted primary becomes a mirror. */
++		compositor->mirror_width = 0;
++		compositor->mirror_height = 0;
++		weston_compositor_update_mirrors(compositor, output);
++	}
++
+ 	weston_compositor_reflow_outputs(compositor);
+ }
+diff --git a/libweston/libweston-internal.h b/libweston/libweston-internal.h
+index 969ff4532..8a7e88696 100644
+--- a/libweston/libweston-internal.h
++++ b/libweston/libweston-internal.h
+@@ -578,6 +578,9 @@ weston_view_buffer_to_output_matrix(const struct weston_view *view,
+ pixman_box32_t
+ weston_matrix_transform_rect(struct weston_matrix *matrix,
+                             pixman_box32_t rect);
++pixman_box32_t
++weston_matrix_transform_rect_inward(struct weston_matrix *matrix,
++                                    pixman_box32_t rect);
+ void
+ weston_matrix_transform_region(pixman_region32_t *dest,
+ 			       struct weston_matrix *matrix,
+diff --git a/libweston/pixman-renderer.c b/libweston/pixman-renderer.c
+index 14ddc568e..2f79b25de 100644
+--- a/libweston/pixman-renderer.c
++++ b/libweston/pixman-renderer.c
+@@ -79,6 +79,9 @@ struct pixman_renderbuffer {
+ 	weston_renderbuffer_discarded_func discarded_cb;
+ 	void *user_data;
+ 	struct wl_list link;
++
++	/* Needs full buffer clear */
++	bool full_clear_needed;
+ };
+ 
+ struct pixman_renderer {
+@@ -625,6 +628,12 @@ pixman_renderer_repaint_output(struct weston_output *output,
+ 	assert(po);
+ 	assert(((struct pixman_renderbuffer *) renderbuffer)->output == output);
+ 
++	if (output->full_clear_needed) {
++		wl_list_for_each(rb, &po->renderbuffer_list, link)
++			rb->full_clear_needed = true;
++		output->full_clear_needed = false;
++	}
++
+ 	/* Accumulate damage in all renderbuffers */
+ 	wl_list_for_each(rb, &po->renderbuffer_list, link) {
+ 		pixman_region32_union(&rb->damage, &rb->damage, output_damage);
+@@ -640,6 +649,23 @@ pixman_renderer_repaint_output(struct weston_output *output,
+ 	if (!po->hw_buffer)
+  		return;
+ 
++	if (rb->full_clear_needed) {
++		pixman_color_t color = {0};
++		pixman_box32_t box = {
++			.x1 = 0,
++			.y1 = 0,
++			.x2 = pixman_image_get_width(rb->image),
++			.y2 = pixman_image_get_height(rb->image),
++		};
++
++		pixman_image_fill_boxes(PIXMAN_OP_SRC, rb->image,
++					&color, 1, &box);
++
++		rb->full_clear_needed = false;
++		pixman_region32_copy(output_damage, &output->region);
++		pixman_region32_copy(&rb->damage, &output->region);
++	}
++
+ 	if (po->shadow_image) {
+ 		repaint_surfaces(output, output_damage);
+ 		pixman_renderer_do_capture_tasks(output,
+diff --git a/libweston/renderer-gl/gl-renderer.c b/libweston/renderer-gl/gl-renderer.c
+index 216ae5256..b20a90494 100644
+--- a/libweston/renderer-gl/gl-renderer.c
++++ b/libweston/renderer-gl/gl-renderer.c
+@@ -157,6 +157,9 @@ struct gl_renderbuffer {
+ 	weston_renderbuffer_discarded_func discarded_cb;
+ 	void *user_data;
+ 	struct wl_list link;
++
++	/* Needs full buffer clear */
++	bool full_clear_needed;
+ };
+ 
+ struct gl_output_state {
+@@ -2188,7 +2191,7 @@ compress_bands(pixman_box32_t *inrects, int nrects, pixman_box32_t **outrects)
+ 
+ static void
+ global_to_surface(pixman_box32_t *rect, const struct weston_paint_node *pnode,
+-		  struct clipper_vertex polygon[4])
++		  struct clipper_vertex polygon[4], bool output_pixels)
+ {
+ 	struct weston_coord_global rect_g[4] = {
+ 		{ .c = weston_coord(rect->x1, rect->y1) },
+@@ -2197,8 +2200,15 @@ global_to_surface(pixman_box32_t *rect, const struct weston_paint_node *pnode,
+ 		{ .c = weston_coord(rect->x1, rect->y2) },
+ 	};
+ 	struct weston_coord rect_s;
++	struct weston_output *output = pnode->output;
+ 	int i;
+ 
++	if (output_pixels) {
++		for (i = 0; i < 4; i++)
++			rect_g[i].c = weston_matrix_transform_coord(
++				&output->inverse_matrix, rect_g[i].c);
++	}
++
+ 	for (i = 0; i < 4; i++) {
+ 		rect_s = weston_coord_global_to_surface_for_paint_node(pnode, rect_g[i]).c;
+ 		polygon[i].x = (float)rect_s.x;
+@@ -2217,16 +2227,41 @@ transform_damage(const struct weston_paint_node *pnode,
+ 		 struct clipper_quad **quads,
+ 		 int *nquads)
+ {
++	pixman_region32_t output_damage;
+ 	pixman_box32_t *rects;
+ 	int nrects, i;
+-	bool compress, axis_aligned;
++	bool compress, axis_aligned, scaled_mirror = false;
+ 	struct clipper_quad *quads_alloc;
+ 	struct clipper_vertex polygon[4];
++	struct weston_output *output = pnode->output;
+ 
+ 	if (*quads)
+ 		return;
+ 
+-	rects = pixman_region32_rectangles(region, &nrects);
++	if (output->compositor->output_mirror && output->mirroring &&
++	    !wl_list_empty(&output->compositor->output_list) &&
++	    output != container_of(output->compositor->output_list.next,
++				   struct weston_output, link)) {
++		struct weston_matrix linear = output->matrix;
++
++		/* Mirror matrices contain only a named transform, scale and
++		 * translation. Removing translation makes matrix_needs_filtering
++		 * distinguish scale from fractional placement; named rotations
++		 * and flips remain unfiltered. */
++		linear.M.col[3].el[0] = 0;
++		linear.M.col[3].el[1] = 0;
++		scaled_mirror = weston_matrix_needs_filtering(&linear);
++	}
++
++	if (scaled_mirror) {
++		pixman_region32_init(&output_damage);
++		weston_matrix_transform_region(&output_damage, &output->matrix,
++					       region);
++		rects = pixman_region32_rectangles(&output_damage, &nrects);
++	} else {
++		rects = pixman_region32_rectangles(region, &nrects);
++	}
++
+ 	compress = nrects >= 4;
+ 	if (compress)
+ 		nrects = compress_bands(rects, nrects, &rects);
+@@ -2244,12 +2279,14 @@ transform_damage(const struct weston_paint_node *pnode,
+ 	 * space. */
+ 	axis_aligned = pnode->simple_transform;
+ 	for (i = 0; i < nrects; i++) {
+-		global_to_surface(&rects[i], pnode, polygon);
++		global_to_surface(&rects[i], pnode, polygon, scaled_mirror);
+ 		clipper_quad_init(&quads_alloc[i], polygon, axis_aligned);
+ 	}
+ 
+ 	if (compress)
+ 		free(rects);
++	if (scaled_mirror)
++		pixman_region32_fini(&output_damage);
+ }
+ 
+ /* Set barycentric coordinates of a sub-mesh of 'count' vertices. 8 barycentric
+@@ -3169,6 +3206,7 @@ gl_renderer_repaint_output(struct weston_output *output,
+ 	struct weston_paint_node *pnode;
+ 	int32_t area_y;
+ 	struct gl_renderbuffer *rb;
++	bool disable_partial_update = false;
+ 
+ 	assert(go);
+ 	assert(!renderbuffer ||
+@@ -3185,6 +3223,12 @@ gl_renderer_repaint_output(struct weston_output *output,
+ 	if (use_output(output) < 0)
+ 		return;
+ 
++	if (output->full_clear_needed) {
++		wl_list_for_each(rb, &go->renderbuffer_list, link)
++			rb->full_clear_needed = true;
++		output->full_clear_needed = false;
++	}
++
+ 	rb = gl_renderer_update_renderbuffers(output, output_damage,
+ 					      renderbuffer);
+ 
+@@ -3230,6 +3274,19 @@ gl_renderer_repaint_output(struct weston_output *output,
+ 			   go->area.width, go->area.height);
+ 	}
+ 
++	if (rb->full_clear_needed) {
++		set_blend_state(gr, NULL, false);
++
++		glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++		glClear(GL_COLOR_BUFFER_BIT);
++
++		rb->full_clear_needed = false;
++		pixman_region32_copy(output_damage, &output->region);
++		pixman_region32_copy(&rb->damage, &output->region);
++
++		disable_partial_update = true;
++	}
++
+ 	/* Update dirty textures. */
+ 	if (gr->wireframe_dirty)
+ 		update_wireframe_tex(gr, &go->area);
+@@ -3256,7 +3313,7 @@ gl_renderer_repaint_output(struct weston_output *output,
+ 
+ 	if (egl_display_has(gr, EXTENSION_KHR_PARTIAL_UPDATE) &&
+ 	    go->egl_surface != EGL_NO_SURFACE &&
+-	    !gr->debug_clear) {
++	    !gr->debug_clear && !disable_partial_update) {
+ 		int n_egl_rects;
+ 		EGLint *egl_rects;
+ 

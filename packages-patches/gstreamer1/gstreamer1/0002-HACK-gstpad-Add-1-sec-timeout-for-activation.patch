@@ -1,70 +1,66 @@
-From dfe6dbb4f31e35b2799338759f34b926d0830f94 Mon Sep 17 00:00:00 2001
+From 2549b26f1fa2f930b1187c87d2561908ee7a9c2f Mon Sep 17 00:00:00 2001
 From: Jeffy Chen <jeffy.chen@rock-chips.com>
-Date: Mon, 29 Nov 2021 14:49:25 +0800
-Subject: [PATCH 2/4] HACK: gstpad: Add 1 sec timeout for activation
+Date: Tue, 15 Dec 2026 17:44:58 +0800
+Subject: [PATCH] HACK: gstpad: Add 1 sec timeout for activation
 
-When using ghost pad, changing the activation mode might cause
-recursive waiting and hang the pipeline.
+Bound the wait on in_activation to 1 second to break recursive
+ghost-pad activation deadlocks. If in_activation is still set on
+timeout, log a warning and return FALSE from pre_activate() instead
+of mutating pad state concurrently with the in-flight activation;
+activate_mode_internal() treats a FALSE return from pre_activate() as
+a fallback no-op (skipping GST_PAD_ACTIVATEMODEFUNC and post_activate()
+and jumping to exit_success to return TRUE).
 
-It's hard to fix it without bring in new issues, let's just add a
-timeout as a workaround.
-
+Upstream: Inappropriate [Rockchip specific]
 Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
 ---
- gst/gstpad.c | 22 ++++++++++++++++++++++
- 1 file changed, 22 insertions(+)
+ gst/gstpad.c | 29 +++++++++++++++++++++++++----
+ 1 file changed, 25 insertions(+), 4 deletions(-)
 
 diff --git a/gst/gstpad.c b/gst/gstpad.c
-index ff7c630e..97f75713 100644
+index 5928087..d121482 100644
 --- a/gst/gstpad.c
 +++ b/gst/gstpad.c
-@@ -981,6 +981,18 @@ gst_pad_mode_get_name (GstPadMode mode)
-   return "unknown";
- }
- 
-+static inline void
-+wait_activation_locked (GstPad * pad)
-+{
-+  /* HACK: 1 sec timeout for activation */
-+  for (gint i = 0; i < 1000; i++) {
-+    if (G_LIKELY (!pad->priv->in_activation))
-+      break;
-+
-+    g_usleep(1000);
-+  }
-+}
-+
- /* Returns TRUE if pad wasn't already in the new_mode */
- static gboolean
- pre_activate (GstPad * pad, GstPadMode new_mode)
-@@ -988,8 +1000,13 @@ pre_activate (GstPad * pad, GstPadMode new_mode)
+@@ -998,8 +998,18 @@ pre_activate (GstPad * pad, GstPadMode new_mode)
    switch (new_mode) {
      case GST_PAD_MODE_NONE:
        GST_OBJECT_LOCK (pad);
-+#if 0
-       while (G_UNLIKELY (pad->priv->in_activation))
-         g_cond_wait (&pad->priv->activation_cond, GST_OBJECT_GET_LOCK (pad));
-+#else
-+      if (G_UNLIKELY (pad->priv->in_activation))
-+        wait_activation_locked (pad);
-+#endif
+-      while (G_UNLIKELY (pad->priv->in_activation))
+-        g_cond_wait (&pad->priv->activation_cond, GST_OBJECT_GET_LOCK (pad));
++      if (G_UNLIKELY (pad->priv->in_activation)) {
++        gint64 end_time = g_get_monotonic_time () + 1 * G_TIME_SPAN_SECOND;
++        while (G_UNLIKELY (pad->priv->in_activation)) {
++          if (!g_cond_wait_until (&pad->priv->activation_cond,
++                  GST_OBJECT_GET_LOCK (pad), end_time)) {
++            GST_WARNING_OBJECT (pad,
++                "Timed out waiting for pad activation before deactivation");
++            GST_OBJECT_UNLOCK (pad);
++            return FALSE;
++          }
++        }
++      }
        if (new_mode == GST_PAD_MODE (pad)) {
          GST_WARNING_OBJECT (pad,
              "Pad is already in the process of being deactivated");
-@@ -1008,8 +1025,13 @@ pre_activate (GstPad * pad, GstPadMode new_mode)
+@@ -1018,8 +1028,19 @@ pre_activate (GstPad * pad, GstPadMode new_mode)
      case GST_PAD_MODE_PUSH:
      case GST_PAD_MODE_PULL:
        GST_OBJECT_LOCK (pad);
-+#if 0
-       while (G_UNLIKELY (pad->priv->in_activation))
-         g_cond_wait (&pad->priv->activation_cond, GST_OBJECT_GET_LOCK (pad));
-+#else
-+      if (G_UNLIKELY (pad->priv->in_activation))
-+        wait_activation_locked (pad);
-+#endif
+-      while (G_UNLIKELY (pad->priv->in_activation))
+-        g_cond_wait (&pad->priv->activation_cond, GST_OBJECT_GET_LOCK (pad));
++      if (G_UNLIKELY (pad->priv->in_activation)) {
++        gint64 end_time = g_get_monotonic_time () + 1 * G_TIME_SPAN_SECOND;
++        while (G_UNLIKELY (pad->priv->in_activation)) {
++          if (!g_cond_wait_until (&pad->priv->activation_cond,
++                  GST_OBJECT_GET_LOCK (pad), end_time)) {
++            GST_WARNING_OBJECT (pad,
++                "Timed out waiting for pad activation before entering %s mode",
++                gst_pad_mode_get_name (new_mode));
++            GST_OBJECT_UNLOCK (pad);
++            return FALSE;
++          }
++        }
++      }
        if (new_mode == GST_PAD_MODE (pad)) {
          GST_WARNING_OBJECT (pad,
              "Pad is already in the process of being activated");
--- 
-2.34.1
-

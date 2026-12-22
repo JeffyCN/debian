@@ -1,9 +1,9 @@
 # Machine-readable source lock consumed by scripts/rockchip-build-pkg.sh
 ORIGIN_TYPE=debian-dsc
-SOURCE_URL=https://snapshot.debian.org/file/1a8be1426f1f7dd005546482b6a0aad7783a46a1
-DSC_SHA256=6b605a3f06f57283b14f8b4682ec6c4378cbb774afcf66a1be76b49250dcc787
-UPSTREAM_VER=1.26.10-1
+SOURCE_URL=https://deb.debian.org/debian/pool/main/g/gst-plugins-base1.0/gst-plugins-base1.0_1.28.10-1.dsc
+DSC_SHA256=f7848a3e9625b48fae4e0e0c2f1481a00d968e15f8ecbcbfb46290f341ff97c5
+UPSTREAM_VER=1.28.10-1
 PATCH_DIR=gstreamer1/gst1-plugins-base
-SIBLING_SHA1=39303d79753220ceedfe545b5d36f558a641c959=gst-plugins-base1.0_1.26.10.orig.tar.xz
-SIBLING_SHA1=54c53963f62fb40a065814f6f3ad2fdca7ee94cc=gst-plugins-base1.0_1.26.10.orig.tar.xz.asc
-SIBLING_SHA1=85b6322f2e573753dd25d14bb06d0f7c044214d8=gst-plugins-base1.0_1.26.10-1.debian.tar.xz
+SIBLING_SHA1=0912ba18dd0119baae8b65885452b9bbac28777b=gst-plugins-base1.0_1.28.10.orig.tar.xz
+SIBLING_SHA1=51499b2a7c2f68aaa9ca48a1394d9889174645cc=gst-plugins-base1.0_1.28.10.orig.tar.xz.asc
+SIBLING_SHA1=06d944e4b9f650265db2c41655dc70ed26df734e=gst-plugins-base1.0_1.28.10-1.debian.tar.xz

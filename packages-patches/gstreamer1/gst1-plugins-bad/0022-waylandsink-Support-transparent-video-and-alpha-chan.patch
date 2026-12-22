@@ -1,0 +1,117 @@
+From 0b4fdf3b05f3d522519ffe6d22ab2def7ef566fb Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 16 Dec 2026 17:37:51 +0800
+Subject: [PATCH] waylandsink: Support transparent video and alpha channel
+
+Respect video alpha channel for surface opaque regions and border
+backgrounds, clear opaque regions when alpha is enabled, guard NULL
+info on layout updates, and parse WAYLANDSINK_FORCE_OPAQUE cleanly.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ gst-libs/gst/wayland/gstwlwindow.c | 51 ++++++++++++++++++++++--------
+ 1 file changed, 38 insertions(+), 13 deletions(-)
+
+diff --git a/gst-libs/gst/wayland/gstwlwindow.c b/gst-libs/gst/wayland/gstwlwindow.c
+index 769a158..f717a33 100644
+--- a/gst-libs/gst/wayland/gstwlwindow.c
++++ b/gst-libs/gst/wayland/gstwlwindow.c
+@@ -101,6 +101,9 @@ typedef struct _GstWlWindowPrivate
+   struct wl_callback *frame_callback;
+   struct wl_callback *commit_callback;
+ 
++  gboolean video_opaque;
++  gboolean area_opaque;
++
+   GstWlWindowLayer layer;
+   gdouble alpha;
+   gboolean has_custom_config;
+@@ -791,25 +794,32 @@ gst_wl_window_resize_video_surface (GstWlWindow * self)
+ }
+ 
+ static void
+-gst_wl_window_set_opaque (GstWlWindow * self, const GstVideoInfo * info)
++gst_wl_window_set_opaque (GstWlWindow * self)
+ {
+   GstWlWindowPrivate *priv = gst_wl_window_get_instance_private (self);
+   struct wl_compositor *compositor;
+   struct wl_region *region;
+ 
+-  /* Set area opaque */
+   compositor = gst_wl_display_get_compositor (priv->display);
+-  region = wl_compositor_create_region (compositor);
+-  wl_region_add (region, 0, 0, G_MAXINT32, G_MAXINT32);
+-  wl_surface_set_opaque_region (priv->area_surface, region);
+-  wl_region_destroy (region);
+ 
+-  if (!GST_VIDEO_INFO_HAS_ALPHA (info)) {
++  if (priv->area_opaque) {
++    /* Set area opaque */
++    region = wl_compositor_create_region (compositor);
++    wl_region_add (region, 0, 0, G_MAXINT32, G_MAXINT32);
++    wl_surface_set_opaque_region (priv->area_surface, region);
++    wl_region_destroy (region);
++  } else {
++    wl_surface_set_opaque_region (priv->area_surface, NULL);
++  }
++
++  if (priv->video_opaque) {
+     /* Set video opaque */
+     region = wl_compositor_create_region (compositor);
+     wl_region_add (region, 0, 0, G_MAXINT32, G_MAXINT32);
+     wl_surface_set_opaque_region (priv->video_surface, region);
+     wl_region_destroy (region);
++  } else {
++    wl_surface_set_opaque_region (priv->video_surface, NULL);
+   }
+ }
+ 
+@@ -903,11 +913,20 @@ gst_wl_window_commit_buffer (GstWlWindow * self, GstWlBuffer * buffer)
+   }
+ 
+   if (G_UNLIKELY (needs_layout_update)) {
++    if (info) {
++      priv->video_opaque = !GST_VIDEO_INFO_HAS_ALPHA (info);
++      priv->area_opaque = priv->video_opaque;
++
++      if (gst_wl_env_is_enabled ("WAYLANDSINK_FORCE_OPAQUE"))
++        priv->area_opaque = priv->video_opaque = TRUE;
++    }
++
+     wl_subsurface_set_sync (priv->video_subsurface);
+     gst_wl_window_resize_video_surface (self);
+-    gst_wl_window_set_opaque (self, info);
+-
+-    gst_wl_window_set_colorimetry (self, &info->colorimetry, minfo, linfo);
++    if (info) {
++      gst_wl_window_set_opaque (self);
++      gst_wl_window_set_colorimetry (self, &info->colorimetry, minfo, linfo);
++    }
+   }
+ 
+   if (G_LIKELY (buffer)) {
+@@ -1094,14 +1113,20 @@ gst_wl_window_update_borders (GstWlWindow * self)
+     buf = gst_buffer_new_allocate (NULL, 1, NULL);
+     wlbuf =
+         wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer (single_pixel,
+-        0, 0, 0, 0xffffffffU);
++        0, 0, 0, priv->area_opaque ? 0xffffffffU : 0);
+   } else {
+     GstVideoFormat format;
+     GstVideoInfo info;
+     GstAllocator *alloc;
+ 
+-    /* we want WL_SHM_FORMAT_XRGB8888 */
+-    format = GST_VIDEO_FORMAT_BGRx;
++    if (priv->area_opaque) {
++      /* we want WL_SHM_FORMAT_XRGB8888 */
++      format = GST_VIDEO_FORMAT_BGRx;
++    } else {
++      /* we want WL_SHM_FORMAT_ARGB8888 */
++      format = GST_VIDEO_FORMAT_BGRA;
++    }
++
+     gst_video_info_set_format (&info, format, width, height);
+     alloc = gst_shm_allocator_get ();
+ 

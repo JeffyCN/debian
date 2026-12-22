@@ -1,0 +1,694 @@
+From f3b1696b7549c8d5f57e12c35afa1343d43666d1 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Thu, 7 May 2020 08:55:42 +0800
+Subject: [PATCH] HACK: Add experimental surface control via app_id
+
+Support controlling desktop surface flags, attributes, and activation
+requests via xdg_toplevel app_id prefixes, gated behind the explicit
+desktop-surface-control meson option (default false).
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ desktop-shell/shell.c         |  69 +++++--
+ desktop-shell/shell.h         |   2 +
+ include/libweston/libweston.h |  15 ++
+ libweston/compositor.c        |  10 +-
+ libweston/desktop/surface.c   | 332 ++++++++++++++++++++++++++++++++++
+ libweston/meson.build         |   4 +
+ meson_options.txt             |   6 +
+ 7 files changed, 426 insertions(+), 12 deletions(-)
+
+diff --git a/desktop-shell/shell.c b/desktop-shell/shell.c
+index 22ab32ae9..9ba5048ba 100644
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -1505,10 +1505,17 @@ static void
+ shell_surface_update_layer(struct shell_surface *shsurf)
+ {
+ 	struct weston_layer_entry *new_layer_link;
++	struct weston_surface *surface =
++		weston_desktop_surface_get_surface(shsurf->desktop_surface);
+ 
+ 	new_layer_link = shell_surface_calculate_layer_link(shsurf);
+ 	assert(new_layer_link);
+ 
++	if (surface->flags & SURFACE_STAY_ON_TOP)
++		new_layer_link = &shsurf->shell->top_layer.view_list;
++	else if (surface->flags & SURFACE_STAY_ON_BOTTOM)
++		new_layer_link = &shsurf->shell->bottom_layer.view_list;
++
+ 	weston_view_move_to_layer(shsurf->view, new_layer_link);
+ 	shell_surface_update_child_surface_layers(shsurf);
+ }
+@@ -1708,8 +1715,9 @@ shell_set_view_fullscreen(struct shell_surface *shsurf)
+ 
+ 	assert(weston_desktop_surface_get_fullscreen(shsurf->desktop_surface));
+ 
+-	weston_view_move_to_layer(shsurf->view,
+-				  &shsurf->shell->fullscreen_layer.view_list);
++	shsurf->state.lowered = false;
++	shell_surface_update_layer(shsurf);
++
+ 	weston_shell_utils_center_on_output(shsurf->view, output);
+ 
+ 	if (!getenv("WESTON_FULLSCREEN_BLACK_BACKGROUND"))
+@@ -1734,8 +1742,6 @@ shell_set_view_fullscreen(struct shell_surface *shsurf)
+ 			       output);
+ 	weston_view_move_to_layer(shsurf->fullscreen.black_view->view,
+ 				  &shsurf->view->layer_link);
+-
+-	shsurf->state.lowered = false;
+ }
+ 
+ static void
+@@ -2216,6 +2222,17 @@ desktop_surface_committed(struct weston_desktop_surface *desktop_surface,
+ 		return;
+ 	}
+ 
++	if (surface->flags & SURFACE_ACTIVATE) {
++		struct weston_seat *seat;
++
++		surface->flags &= ~SURFACE_ACTIVATE;
++
++		wl_list_for_each(seat, &surface->compositor->seat_list,link) {
++			activate(shell, shsurf->view, seat,
++				 WESTON_ACTIVATE_FLAG_CONFIGURE);
++		}
++	}
++
+ 	if (buf_offset.c.x == 0 && buf_offset.c.y == 0 &&
+ 	    shsurf->last_width == surface->width &&
+ 	    shsurf->last_height == surface->height &&
+@@ -2962,6 +2979,10 @@ resume_desktop(struct desktop_shell *shell)
+ 	weston_layer_set_position(&shell->panel_layer,
+ 				  WESTON_LAYER_POSITION_UI);
+ 	weston_layer_set_position(&ws->layer, WESTON_LAYER_POSITION_NORMAL);
++	weston_layer_set_position(&shell->top_layer,
++				  WESTON_LAYER_POSITION_TOP_UI);
++	weston_layer_set_position(&shell->bottom_layer,
++				  WESTON_LAYER_POSITION_BOTTOM_UI);
+ 
+ 	restore_focus_state(shell, get_current_workspace(shell));
+ 
+@@ -3469,10 +3490,8 @@ lower_fullscreen_layer(struct desktop_shell *shell,
+ 		       struct shell_output *lowering_output,
+ 		       struct shell_surface *orig_shsurf)
+ {
+-	struct workspace *ws;
+ 	struct weston_view *view, *prev;
+ 
+-	ws = get_current_workspace(shell);
+ 	wl_list_for_each_reverse_safe(view, prev,
+ 				      &shell->fullscreen_layer.view_list.link,
+ 				      layer_link.link) {
+@@ -3490,10 +3509,10 @@ lower_fullscreen_layer(struct desktop_shell *shell,
+ 		if (shsurf->fullscreen.black_view)
+ 			weston_view_move_to_layer(shsurf->fullscreen.black_view->view, NULL);
+ 
+-		/* Lower the view to the workspace layer */
+-		weston_view_move_to_layer(view, &ws->layer.view_list);
+-
+ 		shsurf->state.lowered = true;
++
++		/* Lower the view to the workspace layer */
++		shell_surface_update_layer(shsurf);
+ 	}
+ }
+ 
+@@ -3517,7 +3536,7 @@ activate(struct desktop_shell *shell, struct weston_view *view,
+ 	struct weston_surface *main_surface;
+ 	struct focus_state *state;
+ 	struct workspace *ws;
+-	struct weston_surface *old_es;
++	struct weston_surface *old_es = NULL;
+ 	struct shell_surface *shsurf, *shsurf_child;
+ 	struct shell_seat *shseat = get_shell_seat(seat);
+ 
+@@ -3537,6 +3556,9 @@ activate(struct desktop_shell *shell, struct weston_view *view,
+ 	if (shsurf->output)
+ 		lower_fullscreen_layer(shell, shsurf->output, shsurf);
+ 
++	if (view->surface->flags & SURFACE_NO_FOCUS)
++		goto no_focus;
++
+ 	weston_view_activate_input(view, seat, flags);
+ 
+ 	if (shseat && shseat->focused_surface &&
+@@ -3559,6 +3581,7 @@ activate(struct desktop_shell *shell, struct weston_view *view,
+ 	old_es = state->keyboard_focus;
+ 	focus_state_set_focus(state, es);
+ 
++no_focus:
+ 	if (weston_desktop_surface_get_fullscreen(shsurf->desktop_surface) &&
+ 	    flags & WESTON_ACTIVATE_FLAG_CONFIGURE)
+ 		shell_set_view_fullscreen(shsurf);
+@@ -3567,7 +3590,7 @@ activate(struct desktop_shell *shell, struct weston_view *view,
+ 	 * order as appropriate. */
+ 	shell_surface_update_layer(shsurf);
+ 
+-	if (shell->focus_animation_type != ANIMATION_NONE) {
++	if (old_es && shell->focus_animation_type != ANIMATION_NONE) {
+ 		assert(shell->focus_animation_type == ANIMATION_DIM_LAYER);
+ 		ws = get_current_workspace(shell);
+ 		animate_focus_change(shell, ws, get_default_view(old_es), get_default_view(es));
+@@ -3676,6 +3699,8 @@ lock(struct desktop_shell *shell)
+ 	if (shell->showing_input_panels)
+ 		weston_layer_unset_position(&shell->input_panel_layer);
+ 	weston_layer_unset_position(&ws->layer);
++	weston_layer_unset_position(&shell->top_layer);
++	weston_layer_unset_position(&shell->bottom_layer);
+ 
+ 	weston_layer_set_position(&shell->lock_layer,
+ 				  WESTON_LAYER_POSITION_LOCK);
+@@ -3984,6 +4009,17 @@ weston_view_set_initial_position(struct weston_view *view,
+ 		}
+ 	}
+ 
++	/* HACK: Place it on the secondary output by default */
++	if (view->surface->flags & SURFACE_DEFAULT_SECONDARY) {
++		pos.c = weston_coord(0, 0);
++		wl_list_for_each(output, &compositor->output_list, link) {
++			if (!weston_output_contains_coord(output, pos)) {
++				target_output = output;
++				goto out;
++			}
++		}
++	}
++
+ 	wl_list_for_each(output, &compositor->output_list, link) {
+ 		if (weston_output_contains_coord(output, pos)) {
+ 			target_output = output;
+@@ -3998,6 +4034,7 @@ weston_view_set_initial_position(struct weston_view *view,
+ 		return;
+ 	}
+ 
++out:
+ 	/* Valid range within output where the surface will still be onscreen.
+ 	 * If this is negative it means that the surface is bigger than
+ 	 * output.
+@@ -4548,6 +4585,8 @@ shell_for_each_layer(struct desktop_shell *shell,
+ 	func(shell, &shell->lock_layer, data);
+ 	func(shell, &shell->input_panel_layer, data);
+ 	func(shell, &shell->workspace.layer, data);
++	func(shell, &shell->top_layer, data);
++	func(shell, &shell->bottom_layer, data);
+ }
+ 
+ static void
+@@ -4861,6 +4900,8 @@ shell_destroy(struct wl_listener *listener, void *data)
+ 
+ 	workspace_destroy(&shell->workspace);
+ 
++	desktop_shell_destroy_layer(&shell->bottom_layer);
++	desktop_shell_destroy_layer(&shell->top_layer);
+ 	desktop_shell_destroy_layer(&shell->panel_layer);
+ 	desktop_shell_destroy_layer(&shell->background_layer);
+ 	desktop_shell_destroy_layer(&shell->lock_layer);
+@@ -5037,6 +5078,8 @@ wet_shell_init(struct weston_compositor *ec,
+ 	weston_layer_init(&shell->background_layer, ec);
+ 	weston_layer_init(&shell->lock_layer, ec);
+ 	weston_layer_init(&shell->input_panel_layer, ec);
++	weston_layer_init(&shell->top_layer, ec);
++	weston_layer_init(&shell->bottom_layer, ec);
+ 
+ 	weston_layer_set_position(&shell->fullscreen_layer,
+ 				  WESTON_LAYER_POSITION_FULLSCREEN);
+@@ -5044,6 +5087,10 @@ wet_shell_init(struct weston_compositor *ec,
+ 				  WESTON_LAYER_POSITION_UI);
+ 	weston_layer_set_position(&shell->background_layer,
+ 				  WESTON_LAYER_POSITION_BACKGROUND);
++	weston_layer_set_position(&shell->top_layer,
++				  WESTON_LAYER_POSITION_TOP_UI);
++	weston_layer_set_position(&shell->bottom_layer,
++				  WESTON_LAYER_POSITION_BOTTOM_UI);
+ 
+ 	wl_list_init(&shell->seat_list);
+ 	wl_list_init(&shell->shsurf_list);
+diff --git a/desktop-shell/shell.h b/desktop-shell/shell.h
+index 88fec75e8..d9259a218 100644
+--- a/desktop-shell/shell.h
++++ b/desktop-shell/shell.h
+@@ -265,6 +265,8 @@ struct desktop_shell {
+ 	struct weston_layer background_layer;
+ 	struct weston_layer lock_layer;
+ 	struct weston_layer input_panel_layer;
++	struct weston_layer top_layer;
++	struct weston_layer bottom_layer;
+ 
+ 	struct wl_listener pointer_focus_listener;
+ 	struct weston_surface *grab_surface;
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index 9afb0c715..e48422411 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -2061,6 +2061,16 @@ struct weston_pointer_constraint {
+ 	struct wl_listener surface_activate_listener;
+ };
+ 
++enum weston_surface_flags {
++	SURFACE_NO_FOCUS		= 1 << 0,
++	SURFACE_STAY_ON_TOP		= 1 << 1,
++	SURFACE_STAY_ON_BOTTOM		= 1 << 2,
++	SURFACE_BLOCKED			= 1 << 3,
++	SURFACE_TRANS_INPUT		= 1 << 4,
++	SURFACE_ACTIVATE		= 1 << 5,
++	SURFACE_DEFAULT_SECONDARY	= 1 << 6,
++};
++
+ struct weston_surface {
+ 	struct weston_trace_flow flow;
+ 	/** Derived from weston_client::internal_id_counter */
+@@ -2239,6 +2249,11 @@ struct weston_surface {
+ 	/* If true, surface is bound to its current output */
+ 	bool bound_to_output;
+ 
++	/* Hacky surface flags */
++	enum weston_surface_flags flags;
++
++	double alpha;
++
+ 	/** the resize freeze for this surface was given up on: the
+ 	 * client does not follow the configure, so stop delaying the
+ 	 * output repaint for it. Kept at the end of the struct to not
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 23a5759c6..f20bb44d2 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -895,7 +895,7 @@ weston_view_create_internal(struct weston_surface *surface)
+ 	str_printf(&view->internal_name, "%s-%" PRIu64,
+ 		   surface->internal_name, view->internal_id);
+ 
+-	view->alpha = 1.0;
++	view->alpha = surface->alpha;
+ 	pixman_region32_init(&view->transform.opaque);
+ 
+ 	wl_list_init(&view->geometry.transformation_list);
+@@ -1128,6 +1128,8 @@ weston_surface_create(struct weston_compositor *compositor,
+ 	str_printf(&surface->internal_name, "%s-%" PRIu64,
+ 		   weston_client_get_internal_name(client), surface->internal_id);
+ 
++	surface->alpha = 1.0;
++
+ 	surface->buffer_viewport.buffer.transform = WL_OUTPUT_TRANSFORM_NORMAL;
+ 	surface->buffer_viewport.buffer.scale = 1;
+ 	surface->buffer_viewport.buffer.src_width = wl_fixed_from_int(-1);
+@@ -2785,6 +2787,12 @@ weston_compositor_pick_view(struct weston_compositor *compositor,
+ 		if (!weston_view_takes_input_at_point(view, surf_pos))
+ 			continue;
+ 
++		if (view->surface->flags & SURFACE_BLOCKED)
++			break;
++
++		if (view->surface->flags & SURFACE_TRANS_INPUT)
++			continue;
++
+ 		return view;
+ 	}
+ 	return NULL;
+diff --git a/libweston/desktop/surface.c b/libweston/desktop/surface.c
+index 9a24397f6..9794c6630 100644
+--- a/libweston/desktop/surface.c
++++ b/libweston/desktop/surface.c
+@@ -25,6 +25,8 @@
+ 
+ #include <string.h>
+ #include <assert.h>
++#include <ctype.h>
++#include <errno.h>
+ 
+ #include <wayland-server.h>
+ 
+@@ -843,6 +845,331 @@ weston_desktop_surface_set_position(struct weston_desktop_surface *surface,
+ 	}
+ }
+ 
++#ifdef ENABLE_DESKTOP_SURFACE_CONTROL
++/* Find a control prefix in the string. The prefix must start the
++ * string or follow a token or section separator, so that a title
++ * which merely mentions the prefix is not treated as a control
++ * string, while a chained section (attrs=...|;requests=...) is. */
++static char *
++weston_desktop_find_control_prefix(char *s, const char *prefix)
++{
++	char *p = strstr(s, prefix);
++
++	while (p) {
++		if (p == s || p[-1] == '|' || p[-1] == ';' || p[-1] == '&')
++			return p;
++		p = strstr(p + 1, prefix);
++	}
++
++	return NULL;
++}
++
++static bool
++weston_desktop_surface_set_flags(struct weston_desktop_surface *surface,
++				 char *s)
++{
++	struct weston_surface *wsurface = surface->surface;
++	char *p;
++
++#define SURFACE_FLAG_PREFIX "flags="
++	/* Only honour the control prefix at the start of the string or
++	 * at a token boundary. Searching anywhere in the string would
++	 * hijack a title that merely mentions "flags=" and destroy the
++	 * original text. */
++	s = weston_desktop_find_control_prefix(s, SURFACE_FLAG_PREFIX);
++	if (!s)
++		return false;
++
++	s += strlen(SURFACE_FLAG_PREFIX);
++
++	char *saveptr = NULL;
++	p = strtok_r(s, "|", &saveptr);
++	while (p) {
++		enum weston_surface_flags flag = 0;
++		bool clear = false;
++		bool section_end = false;
++		char *sep;
++
++		switch (p[0]) {
++		case ';':
++			/* fall through */
++		case '&':
++			return true;
++		case '-':
++			clear = true;
++			/* fall through */
++		case '+':
++			p++;
++		default:
++			break;
++		}
++
++		/* A section separator inside the token ends this
++		 * section: apply what precedes it and stop. */
++		sep = strpbrk(p, ";&");
++		if (sep) {
++			*sep = '\0';
++			section_end = true;
++		}
++
++		if (!strcmp(p, "no-focus"))
++			flag = SURFACE_NO_FOCUS;
++		else if (!strcmp(p, "stay-on-top"))
++			flag = SURFACE_STAY_ON_TOP;
++		else if (!strcmp(p, "stay-on-bottom"))
++			flag = SURFACE_STAY_ON_BOTTOM;
++		else if (!strcmp(p, "blocked"))
++			flag = SURFACE_BLOCKED;
++		else if (!strcmp(p, "trans-input"))
++			flag = SURFACE_TRANS_INPUT;
++		else if (!strcmp(p, "default-secondary"))
++			flag = SURFACE_DEFAULT_SECONDARY;
++		else
++			weston_log("%s: warning: unsupported flag: %s\n",
++				   __func__, p);
++
++		if (clear)
++			wsurface->flags &= ~flag;
++		else
++			wsurface->flags |= flag;
++
++		if (section_end)
++			return true;
++
++		p = strtok_r(NULL, "|", &saveptr);
++	};
++
++	return true;
++}
++
++static bool
++weston_desktop_surface_set_requests(struct weston_desktop_surface *surface,
++				    char *s)
++{
++	struct weston_surface *wsurface = surface->surface;
++	char *p;
++
++#define SURFACE_REQUEST_PREFIX "requests="
++	s = weston_desktop_find_control_prefix(s, SURFACE_REQUEST_PREFIX);
++	if (!s)
++		return false;
++
++	s += strlen(SURFACE_REQUEST_PREFIX);
++
++	char *saveptr = NULL;
++	p = strtok_r(s, "|", &saveptr);
++	while (p) {
++		bool section_end = false;
++		char *sep;
++
++		switch (p[0]) {
++		case ';':
++			/* fall through */
++		case '&':
++			return true;
++		default:
++			break;
++		}
++
++		/* A section separator inside the token ends this
++		 * section: apply what precedes it and stop. */
++		sep = strpbrk(p, ";&");
++		if (sep) {
++			*sep = '\0';
++			section_end = true;
++		}
++
++		if (!strcmp(p, "activate")) {
++			struct weston_coord_surface zero;
++
++			wsurface->flags |= SURFACE_ACTIVATE;
++
++			if (weston_desktop_surface_get_user_data(surface)) {
++				zero = weston_coord_surface(0, 0, wsurface);
++				weston_desktop_api_committed(surface->desktop,
++							     surface, zero);
++			}
++		} else {
++			weston_log("%s: warning: unsupported request: %s\n",
++				   __func__, p);
++		}
++
++		if (section_end)
++			return true;
++
++		p = strtok_r(NULL, "|", &saveptr);
++	};
++
++	return true;
++}
++
++static void
++weston_surface_set_alpha(struct weston_surface *wsurface, float alpha)
++{
++	struct weston_subsurface *sub;
++	struct weston_view *view;
++
++	wsurface->alpha = alpha;
++	if (alpha < 1.0)
++		wsurface->is_opaque = false;
++
++	wl_list_for_each(view, &wsurface->views,
++			 surface_link) {
++		view->alpha = alpha;
++		weston_view_geometry_dirty(view);
++	}
++
++	wl_list_for_each(sub, &wsurface->subsurface_list,
++			 parent_link) {
++		if (sub->surface != wsurface)
++			weston_surface_set_alpha(sub->surface, alpha);
++	}
++}
++
++static bool
++weston_desktop_surface_set_attrs(struct weston_desktop_surface *surface,
++				 char *s)
++{
++	struct weston_surface *wsurface = surface->surface;
++	char *p;
++
++#define SURFACE_ATTRS_PREFIX "attrs="
++	s = weston_desktop_find_control_prefix(s, SURFACE_ATTRS_PREFIX);
++	if (!s)
++		return false;
++
++	s += strlen(SURFACE_ATTRS_PREFIX);
++
++	char *saveptr = NULL;
++	p = strtok_r(s, "|", &saveptr);
++	while (p) {
++		bool section_end = false;
++		char *sep;
++
++		switch (p[0]) {
++		case ';':
++			/* fall through */
++		case '&':
++			return true;
++		default:
++			break;
++		}
++
++		/* A section separator inside the token ends this
++		 * section: apply what precedes it and stop. */
++		sep = strpbrk(p, ";&");
++		if (sep) {
++			*sep = '\0';
++			section_end = true;
++		}
++
++#define SURFACE_ATTR_ALPHA "alpha:"
++#define SURFACE_ATTR_POSITION "pos:"
++
++		if (!strncmp(p, SURFACE_ATTR_ALPHA,
++			     strlen(SURFACE_ATTR_ALPHA))) {
++			const char *start = p + strlen(SURFACE_ATTR_ALPHA);
++			char *end = NULL;
++			double alpha;
++
++			/* An unparsable input is rejected instead of
++			 * silently making the surface invisible, and
++			 * so is leading whitespace around the value. */
++			if (isspace((unsigned char)*start))
++				goto bad_alpha;
++
++			errno = 0;
++			alpha = strtod(start, &end);
++			if (end == start || *end != '\0' || errno == ERANGE ||
++			    alpha != alpha)
++				goto bad_alpha;
++
++			/* Clamp out-of-range values, infinity included. */
++			if (!(alpha >= 0.0))
++				alpha = 0.0;
++			else if (!(alpha <= 1.0))
++				alpha = 1.0;
++			weston_surface_set_alpha(wsurface, alpha);
++			goto next_attr;
++
++bad_alpha:
++			weston_log("%s: warning: invalid alpha: %s\n",
++				   __func__, p);
++		} else if (!strncmp(p, SURFACE_ATTR_POSITION,
++			     strlen(SURFACE_ATTR_POSITION))) {
++			const char *start = p + strlen(SURFACE_ATTR_POSITION);
++			const char *start2;
++			char *end = NULL;
++			long lx, ly;
++
++			/* No leading whitespace: "pos: 1, 2" and
++			 * "pos:1 ,2" are rejected just like any other
++			 * value with garbage around the numbers. */
++			if (isspace((unsigned char)*start))
++				goto bad_position;
++
++			errno = 0;
++			lx = strtol(start, &end, 10);
++			if (end == start || *end != ',' || errno == ERANGE)
++				goto bad_position;
++
++			start2 = end + 1;
++			if (isspace((unsigned char)*start2))
++				goto bad_position;
++			ly = strtol(start2, &end, 10);
++			if (end == start2 || *end != '\0' ||
++			    errno == ERANGE ||
++			    lx < INT32_MIN || lx > INT32_MAX ||
++			    ly < INT32_MIN || ly > INT32_MAX)
++				goto bad_position;
++
++			weston_desktop_surface_set_position(surface,
++							    (int32_t)lx,
++							    (int32_t)ly);
++			goto next_attr;
++
++bad_position:
++			weston_log("%s: warning: invalid position: %s\n",
++				   __func__, p);
++		} else {
++			weston_log("%s: warning: unsupported attr: %s\n",
++				   __func__, p);
++		}
++
++next_attr:
++		if (section_end)
++			return true;
++		p = strtok_r(NULL, "|", &saveptr);
++	};
++
++	return true;
++}
++
++static bool
++weston_desktop_surface_handle_config(struct weston_desktop_surface *surface,
++				     const char *s)
++{
++	char *tmp;
++	bool handled = false;
++
++	tmp = strdup(s);
++	if (tmp == NULL)
++		return false;
++
++	handled |= weston_desktop_surface_set_flags(surface, tmp);
++
++	strcpy(tmp, s);
++	handled |= weston_desktop_surface_set_requests(surface, tmp);
++
++	strcpy(tmp, s);
++	handled |= weston_desktop_surface_set_attrs(surface, tmp);
++
++	free(tmp);
++	return handled;
++}
++
++#endif /* ENABLE_DESKTOP_SURFACE_CONTROL */
++
+ void
+ weston_desktop_surface_set_title(struct weston_desktop_surface *surface,
+ 				 const char *title)
+@@ -865,6 +1192,11 @@ weston_desktop_surface_set_app_id(struct weston_desktop_surface *surface,
+ {
+ 	char *tmp, *old;
+ 
++#ifdef ENABLE_DESKTOP_SURFACE_CONTROL
++	if (weston_desktop_surface_handle_config(surface, app_id))
++		return;
++#endif
++
+ 	tmp = strdup(app_id);
+ 	if (tmp == NULL)
+ 		return;
+diff --git a/libweston/meson.build b/libweston/meson.build
+index c0a1a187a..c1298301f 100644
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -123,6 +123,10 @@ if get_option('vnc-allow-no-pam')
+ 	config_h.set('ENABLE_VNC_NO_PAM', '1')
+ endif
+ 
++if get_option('desktop-surface-control')
++	config_h.set('ENABLE_DESKTOP_SURFACE_CONTROL', '1')
++endif
++
+ if get_option('perfetto')
+ 	srcs_libweston += [
+ 		'perfetto/annotations.c',
+diff --git a/meson_options.txt b/meson_options.txt
+index 113e1971d..2601b6852 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -229,3 +229,9 @@ option(
+ 	value: false,
+ 	description: 'Allow VNC backend to run without PAM authentication when libpam is absent.'
+ )
++option(
++	'desktop-surface-control',
++	type: 'boolean',
++	value: false,
++	description: 'Allow desktop surface flags/attrs/requests control via xdg app_id.'
++)
