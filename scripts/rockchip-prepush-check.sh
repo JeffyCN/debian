@@ -1,4 +1,5 @@
 #!/bin/bash -e
+set -euo pipefail
 # Pre-push gate for the public JeffyCN/debian repository.
 # Fails (exit 1) unless the repository is 100% pure text, under 5 MB,
 # and free of internal/intranet residue.
