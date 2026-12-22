@@ -1,0 +1,16 @@
+#!/bin/bash -e
+
+# Enable Weston desktop and SSH on boot
+systemctl enable weston.service ssh.service 2>/dev/null || true
+
+# Ensure hostname matches declarative config (never inherit build host)
+echo "rockchip" > /etc/hostname
+
+# Default locale (en_US.UTF-8)
+if [ -f /etc/locale.gen ]; then
+	sed -i 's/^# *\(en_US.UTF-8\)/\1/' /etc/locale.gen
+	locale-gen en_US.UTF-8 2>/dev/null || true
+fi
+
+# Record final package list for cleanroom verification
+dpkg-query -W -f='${Package} ${Version}\n' > /rootfs-packages.txt

@@ -36,6 +36,10 @@ For unprivileged CI/build hosts (with `uidmap` `newuidmap`/`newgidmap` and a
   invoking user. Includes `ROCKCHIP_UNSHARE_ACTIVE=1` re-entry protection,
   a strict `-Ur`/`-m` flag whitelist, and `./tools/unshare --cleanup <dir>...`
   to remove subuid-owned directories left by an interrupted build.
+- On `x86_64` hosts building `arm64`, `qemu-user-static` and `binfmt-support`
+  are required for chroot execution. `mk-base-debian.sh` includes `gpgv`,
+  `debian-archive-keyring`, and `locales`, and `mk-rootfs-trixie.sh`
+  temporarily sets `APT::Sandbox::User "root"` during `unshare` builds.
 
 
 Debian-based host (tested on Debian 12/13, x86_64), root or sudo:
@@ -51,6 +55,48 @@ lb --version
 test -x /usr/bin/qemu-aarch64-static && echo qemu ok
 test -e /proc/sys/fs/binfmt_misc/qemu-aarch64 && echo binfmt ok
 ```
+
+## Declarative build with mkosi
+
+An official declarative `mkosi` configuration (`mkosi.conf`,
+`mkosi.postinst.chroot`, and `mkosi.profiles/<soc>/mkosi.conf`) is
+provided alongside the legacy `mk-*.sh` chain for clean, rootless,
+single-step Debian `trixie` (`arm64`) builds without first-boot
+`rockchip.sh` package installation:
+
+```
+./scripts/rockchip-fetch-external.sh          # SHA256-locked custom assets
+# Stage the fetched arm64 .deb files into a flat package directory
+mkdir -p mkosi.packages
+find packages/arm64 -name '*.deb' -exec ln -sf "$(pwd)"/{} mkosi.packages/ \;
+
+# Build rootfs directory for the target SoC profile
+mkosi --profile=rk3588 --package-directory=mkosi.packages
+
+# Pack an ext4 partition image for flashing (optional)
+mke2fs -t ext4 -L rootfs -d output/rockchip-debian-trixie rockchip-rootfs.img 2G
+```
+
+Available SoC profiles under `mkosi.profiles/`:
+
+| profile | Mali GPU driver package |
+| --- | --- |
+| `rk3588` | `libmali-valhall-g610-g29p1` |
+| `rk3576` | `libmali-bifrost-g52-g29p1` |
+| `rk3568` | `libmali-bifrost-g52-g29p1` |
+| `rk3572` | `libmali-valhall-g310-g29p1` |
+
+Each profile also installs `librockchip-mpp1`, `librockchip-vpu0`,
+`librga2`, `gstreamer1.0-rockchip1`, and `libv4l-rkmpp` at build time.
+`mkosi.conf` configures `Hostname=rockchip`, `RootPassword=rockchip`,
+`ExtraTrees=overlay`, Weston, GStreamer, `dhcpcd-base`, and
+`openssh-server`; `mkosi.postinst.chroot` enables `weston.service` and
+`ssh.service`, generates `en_US.UTF-8`, and writes
+`/rootfs-packages.txt`.
+
+Note: The legacy `mk-base-debian.sh` / `mk-rootfs.sh` / `mk-image.sh`
+flow remains below until `mkosi` completes full `191` and hardware
+verification.
 
 ## Standard build path (public, standalone)
 
@@ -192,6 +238,27 @@ Inside the full Rockchip SDK tree, keep the local `packages/`,
 `ROCKCHIP_SDK_EXTRAS=1` (and `VERSION=debug` if wanted); everything
 else works identically. The two paths are intentionally divergent:
 the public path never touches closed-source vendor binaries.
+
+## Flashing the Rootfs Image
+
+Flash `rockchip-rootfs.img` (produced by either `mkosi` + `mke2fs -d` or
+`./mk-image.sh`) to the `rootfs` partition in Loader/Maskrom mode:
+
+```bash
+# Option 1: upgrade_tool (Rockchip Linux tool)
+sudo upgrade_tool DI -rootfs rockchip-rootfs.img
+sudo upgrade_tool RD
+
+# Option 2: rkdeveloptool (open-source tool)
+# Replace <start_sector> with the rootfs partition offset from parameter.txt
+rkdeveloptool ppt
+rkdeveloptool wl <start_sector> rockchip-rootfs.img
+rkdeveloptool rd
+```
+
+For `mkosi` builds, default login credentials are `root` / `rockchip`,
+hostname is `rockchip`, `weston.service` starts automatically, and SSH
+(`openssh-server`) listens on port `22`.
 
 ## Pre-push gate
 

@@ -108,8 +108,12 @@ if ls packages-local/$ARCH/custom/*.deb >/dev/null 2>&1; then
 	"${SUDO[@]}" cp -rpf packages-local/$ARCH/custom/*.deb $TARGET_ROOTFS_DIR/packages/custom/
 fi
 
-# overlay folder
+# overlay folder (normalize git-untracked 0700 dir modes except .ssh/private)
 "${SUDO[@]}" cp -rpf overlay/* $TARGET_ROOTFS_DIR/
+"${SUDO[@]}" find overlay -type d ! -name '.ssh' ! -name 'private' -printf '%P\n' | \
+	while IFS= read -r rel; do
+		[ -n "$rel" ] && "${SUDO[@]}" chmod 00755 "$TARGET_ROOTFS_DIR/$rel" 2>/dev/null || true
+	done
 
 # overlay-firmware folder (closed-source NPU/firmware stack, EXTRAS-gated)
 if [ "$EXTRAS" == "1" ] && [ -d overlay-firmware ]; then
@@ -164,6 +168,10 @@ DEBIAN_SECURITY_MIRROR=\"${DEBIAN_SECURITY_MIRROR:-https://mirrors.tuna.tsinghua
 DEBIAN_SNAPSHOT=\"${DEBIAN_SNAPSHOT:-}\"
 ROCKCHIP_SDK_EXTRAS=$EXTRAS
 WITH_CHROMIUM=$WITH_CHROMIUM
+ROCKCHIP_MALI=\"${ROCKCHIP_MALI:-valhall-g610-g29p1}\"
+ROCKCHIP_ROOTFS_MODE=\"${ROCKCHIP_ROOTFS_MODE}\"
+RK_DEV_ROOT_SSH=\"${RK_DEV_ROOT_SSH:-0}\"
+VERSION=\"${VERSION}\"
 BUILDENVEOF"
 
 cat << 'CHEOF' | "${SUDO[@]}" chroot "$TARGET_ROOTFS_DIR" /bin/bash --norc --noprofile
@@ -178,6 +186,21 @@ rm -f /tmp/.build_id
 # Load build parameters passed from the host
 . /tmp/.build_env
 rm -f /tmp/.build_env
+# Ensure dbus config directories are world-readable/traversable
+if [ -d /usr/share/dbus-1 ]; then
+	chmod 0755 /usr/share/dbus-1
+	[ -d /usr/share/dbus-1/system.d ] && chmod -R a+rX /usr/share/dbus-1/system.d
+fi
+
+# In rootless unshare + qemu-user builds, apt's _apt sandbox fails under
+# nested user namespaces; disable it only for the duration of this build.
+if [ "${ROCKCHIP_ROOTFS_MODE:-}" = "unshare" ]; then
+	printf 'APT::Sandbox::User "root";\n' > /etc/apt/apt.conf.d/99-unshare-sandbox-root
+fi
+echo "rockchip" > /etc/hostname
+if ! grep -q 'rockchip' /etc/hosts 2>/dev/null; then
+	printf '127.0.0.1\tlocalhost rockchip\n::1\t\tlocalhost ip6-localhost ip6-loopback\n' > /etc/hosts
+fi
 # Apply host terminal size so output lines up correctly
 stty cols "${TERM_COLS:-80}" rows "${TERM_ROWS:-24}" 2>/dev/null || true
 
@@ -359,13 +382,34 @@ echo -e "[32m    [OK] Boot-wait services masked[0m"
 # ============================================================
 step "Check desktop environment"
 
+HAS_XORG=1
 if ! [ -e /usr/bin/X ]; then
-	echo -e "\033[33m  [WARN] No desktop (/usr/bin/X not found), skipping desktop packages\033[0m"
-	echo -e "\033[32m  [OK] Base system build done, skipping remaining steps\033[0m"
-	exit 0
+	HAS_XORG=0
+	echo -e "\033[33m  [INFO] No Xorg (/usr/bin/X not found), continuing with Weston/GStreamer/vendor packages\033[0m"
+else
+	echo -e "\033[32m  [OK] Xorg detected, continuing with full desktop & multimedia stack\033[0m"
 fi
 
-echo -e "\033[32m  [OK] Desktop detected, continuing with multimedia & graphics\033[0m"
+# Ensure SSH server and wired DHCP networking are enabled on boot.
+# Root SSH password login is opt-in only (RK_DEV_ROOT_SSH=1 or VERSION=debug);
+# release images keep sshd default (prohibit-password) to avoid public-image risk.
+pkg_install "OpenSSH server" openssh-server || true
+echo "root:rockchip" | chpasswd
+if [ "${RK_DEV_ROOT_SSH:-0}" = "1" ] || [ "${VERSION:-}" = "debug" ]; then
+	mkdir -p /etc/ssh/sshd_config.d
+	install -m 0644 /dev/null /etc/ssh/sshd_config.d/50-root.conf
+	printf 'PermitRootLogin yes\n' > /etc/ssh/sshd_config.d/50-root.conf
+fi
+systemctl enable ssh 2>/dev/null || true
+mkdir -p /etc/systemd/network
+cat > /etc/systemd/network/20-wired.network <<'NETEOF'
+[Match]
+Name=en* eth*
+
+[Network]
+DHCP=yes
+NETEOF
+systemctl enable systemd-networkd 2>/dev/null || true
 
 # ============================================================
 #  Step 7: RGA / Video codec / GStreamer
@@ -387,9 +431,12 @@ pkg_install "GStreamer Good plugin" /packages/gst-plugins-good1.0/*.deb
 step "Install camera support"
 
 apt-get purge -y libcamera0.4 2>/dev/null || true
-pkg_install "Camera tools" cheese v4l-utils libcamera-dev libspa-0.2-libcamera libspa-0.2-modules pipewire
+pkg_install "Camera tools" v4l-utils libcamera-dev libspa-0.2-libcamera libspa-0.2-modules pipewire
 pkg_install "libv4l" /packages/libv4l/*.deb
-pkg_install "Cheese camera" /packages/cheese/*.deb
+if [ "$HAS_XORG" = "1" ]; then
+	pkg_install "Cheese" cheese
+	pkg_install "Cheese camera" /packages/cheese/*.deb
+fi
 pkg_install "libcamera" /packages/libcamera/*.deb
 
 # ============================================================
@@ -436,6 +483,7 @@ fi
 step "Install Chinese fonts & input method"
 
 echo -e "\033[36m  -> Configuring zh_CN locale ...\033[0m"
+[ -f /etc/locale.gen ] || printf 'zh_CN.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\n' > /etc/locale.gen
 sed -i 's/^# *\(zh_CN.UTF-8\)/\1/' /etc/locale.gen
 locale-gen
 update-locale LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh
@@ -447,7 +495,7 @@ pkg_install "ibus input method" ibus ibus-libpinyin
 #  Step 13: Pipewire audio
 # ============================================================
 step "Install pipewire audio"
-pkg_install "Pipewire" pipewire pipewire-pulse pipewire-alsa libspa-0.2-bluetooth
+pkg_install "Pipewire & ALSA tools" alsa-utils pipewire pipewire-pulse pipewire-alsa libspa-0.2-bluetooth
 
 # ============================================================
 #  Step 14: Weston / Wayland
@@ -471,21 +519,21 @@ fi
 #  Step 15: Mutter (GL_OES_EGL_image_external NV12 compositing)
 # ============================================================
 step "Install mutter compositor"
-if ls /packages/mutter/*.deb >/dev/null 2>&1; then
+if [ "$HAS_XORG" = "1" ] && ls /packages/mutter/*.deb >/dev/null 2>&1; then
 	pkg_install "Mutter" /packages/mutter/*.deb gnome-session
 else
-	echo -e "\033[33m  [WARN] /packages/mutter/ not found, skipping\033[0m"
+	echo -e "\033[33m  [INFO] Mutter skipped (HAS_XORG=$HAS_XORG or /packages/mutter/ absent)\033[0m"
 fi
 
 # ============================================================
 #  Step 16: Totem media player
 # ============================================================
 step "Install totem media player"
-pkg_install "python3-xdg" python3-xdg
-if ls /packages/totem/*.deb >/dev/null 2>&1; then
+if [ "$HAS_XORG" = "1" ] && ls /packages/totem/*.deb >/dev/null 2>&1; then
+	pkg_install "python3-xdg" python3-xdg
 	pkg_install "Totem" /packages/totem/*.deb
 else
-	echo -e "\033[33m  [WARN] /packages/totem/ not found, skipping\033[0m"
+	echo -e "\033[33m  [INFO] Totem skipped (HAS_XORG=$HAS_XORG or /packages/totem/ absent)\033[0m"
 fi
 
 # ============================================================
@@ -498,12 +546,14 @@ if ls /packages/custom/*.deb >/dev/null 2>&1; then
 	pkg_install "Custom local packages" /packages/custom/*.deb
 fi
 
-# GPU/ISP/NPU debs are picked by chip and board at first boot, so stage
-# them flat in / for rockchip.sh instead of installing them here. The
-# first-boot flow removes them with 'rm -rf /*.deb /*.tar', and the SDK
-# post-debian hook installs and removes them the same way when building
-# a board-specific image.
-cp -f /packages/libmali/*.deb / 2>/dev/null || true
+# Install selected Mali GPU userspace driver directly at build time
+# (replaces legacy first-boot rockchip.service apt install /*.deb flow).
+# Override with ROCKCHIP_MALI=bifrost-g52-g29p1 / none as needed.
+if [ "$ROCKCHIP_MALI" != "none" ] && ls /packages/libmali/libmali-${ROCKCHIP_MALI}*.deb >/dev/null 2>&1; then
+	pkg_install "Mali GPU driver (${ROCKCHIP_MALI})" /packages/libmali/libmali-${ROCKCHIP_MALI}*.deb
+else
+	echo -e "\033[33m  [INFO] libmali skipped (ROCKCHIP_MALI=$ROCKCHIP_MALI)\033[0m"
+fi
 if [ "$ROCKCHIP_SDK_EXTRAS" == "1" ]; then
 	cp -f /packages/rkisp/*.deb / 2>/dev/null || true
 	cp -f /packages/rkaiq/*.deb / 2>/dev/null || true
@@ -535,18 +585,18 @@ fi
 step "Shrink: remove unnecessary packages"
 
 # DRI libraries - keep only the ones needed for Rockchip
-if [ -e "/usr/lib/arm-linux-gnueabihf/dri" ]; then
-	sed -i "1aexport LD_PRELOAD=/usr/lib/arm-linux-gnueabihf/libdrm-cursor.so.1" /usr/bin/X
+if [ -e "/usr/lib/arm-linux-gnueabihf/dri/rockchip_dri.so" ]; then
+	[ -e /usr/bin/X ] && sed -i "1aexport LD_PRELOAD=/usr/lib/arm-linux-gnueabihf/libdrm-cursor.so.1" /usr/bin/X
 	cd /usr/lib/arm-linux-gnueabihf/dri/
-	cp kms_swrast_dri.so swrast_dri.so rockchip_dri.so /
-	rm /usr/lib/arm-linux-gnueabihf/dri/*.so
-	mv /*.so /usr/lib/arm-linux-gnueabihf/dri/
-elif [ -e "/usr/lib/aarch64-linux-gnu/dri" ]; then
-	sed -i "1aexport LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libdrm-cursor.so.1" /usr/bin/X
+	cp kms_swrast_dri.so swrast_dri.so rockchip_dri.so / 2>/dev/null || true
+	rm -f /usr/lib/arm-linux-gnueabihf/dri/*.so
+	mv /*.so /usr/lib/arm-linux-gnueabihf/dri/ 2>/dev/null || true
+elif [ -e "/usr/lib/aarch64-linux-gnu/dri/rockchip_dri.so" ]; then
+	[ -e /usr/bin/X ] && sed -i "1aexport LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libdrm-cursor.so.1" /usr/bin/X
 	cd /usr/lib/aarch64-linux-gnu/dri/
-	cp kms_swrast_dri.so swrast_dri.so rockchip_dri.so /
-	rm /usr/lib/aarch64-linux-gnu/dri/*.so
-	mv /*.so /usr/lib/aarch64-linux-gnu/dri/
+	cp kms_swrast_dri.so swrast_dri.so rockchip_dri.so / 2>/dev/null || true
+	rm -f /usr/lib/aarch64-linux-gnu/dri/*.so
+	mv /*.so /usr/lib/aarch64-linux-gnu/dri/ 2>/dev/null || true
 	rm -f /etc/profile.d/qt.sh
 fi
 cd /
@@ -620,6 +670,24 @@ echo -e "\033[36m  -> Removing unused fonts ...\033[0m"
 rm -rf /usr/share/fonts/X11 /usr/share/fonts/type1
 
 echo -e "\033[36m  -> Cleaning APT cache ...\033[0m"
+rm -f /etc/apt/apt.conf.d/99-unshare-sandbox-root
+# Explicit spine directory & config file modes (do NOT blanket-sweep 0700 dirs,
+# so systemd DynamicUser/private, /etc/ssl/private, /home/*/.ssh stay intact).
+chmod 00755 / /usr /etc /var /usr/share /usr/lib /etc/systemd 2>/dev/null || true
+chmod 01777 /tmp /var/tmp 2>/dev/null || true
+chmod 0644 /etc/resolv.conf /etc/hostname /etc/hosts /etc/locale.gen \
+	/etc/default/locale /etc/apt/sources.list /etc/ld.so.cache \
+	/etc/ssl/certs/ca-certificates.crt 2>/dev/null || true
+if [ -d /usr/share/dbus-1/system.d ]; then
+	chmod 00755 /usr/share/dbus-1
+	chmod -R a+rX /usr/share/dbus-1/system.d
+fi
+# Avoid shipping baked-in SSH host keys or a cloned machine-id across boards.
+rm -f /etc/ssh/ssh_host_*
+: > /etc/machine-id
+chmod 0444 /etc/machine-id
+rm -f /var/lib/dbus/machine-id
+ln -s /etc/machine-id /var/lib/dbus/machine-id
 apt-get clean 2>/dev/null || true
 rm -rf /var/cache/apt/* /var/lib/apt/lists/* /packages
 

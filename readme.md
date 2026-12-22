@@ -4,9 +4,9 @@ A set of shell scripts that will build GNU/Linux distribution rootfs image
 for rockchip platform.
 
 > NOTE: For the public standalone build path (no internal SDK), follow
-> `README.rockchip` first: fetch the prebuilt custom package assets, then
-> run the standard `mk-base-debian.sh` / `mk-rootfs.sh` / `mk-image.sh`
-> chain as documented there.
+> `README.rockchip` first: it documents both the declarative `mkosi`
+> workflow (`mkosi.conf` + `mkosi.profiles/<soc>/`) and the legacy
+> `mk-base-debian.sh` / `mk-rootfs.sh` / `mk-image.sh` chain.
 
 ## Available Distro
 

@@ -77,10 +77,12 @@ if [ "$ROCKCHIP_ROOTFS_MODE" = "unshare" ] && [ -n "$MMDEBSTRAP_BIN" ]; then
 		exit 1
 	fi
 	OUT_TAR="rockchip-debian-${RELEASE}-${TARGET}-${ARCH}-$(date -u +%Y%m%d).tar.gz"
-	MMDEBSTRAP_INCLUDE="${MMDEBSTRAP_INCLUDE:-ca-certificates,systemd,systemd-sysv,udev}"
+	MMDEBSTRAP_INCLUDE="${MMDEBSTRAP_INCLUDE:-ca-certificates,debian-archive-keyring,gpgv,locales,systemd,systemd-sysv,udev}"
+	umask 0022
 	echo -e "\033[36m Building rootless base tarball via $MMDEBSTRAP_BIN --mode=unshare ...... \033[0m"
 	"$MMDEBSTRAP_BIN" --mode=unshare --arch="$ARCH" --variant=minbase \
 		${MMDEBSTRAP_INCLUDE:+--include="$MMDEBSTRAP_INCLUDE"} \
+		--setup-hook='chmod 00755 "$1" && find "$1" -xdev -type d ! -name partial ! -path "$1/tmp" -exec chmod 00755 {} + && chmod 01777 "$1/tmp"' \
 		--keyring="$DEBIAN_ARCHIVE_KEYRING" \
 		"$RELEASE" "$OUT_TAR" \
 		"${DEBIAN_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/debian}"
