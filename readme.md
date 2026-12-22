@@ -95,7 +95,11 @@ Creating the ext4 image(linaro-rootfs.img):
 
 ## Package Code Base
 
-Please apply [those patches](https://github.com/rockchip-linux/rk-rootfs-build/tree/master/packages-patches) to release code base before rebuilding!
+The patch list at [rockchip-linux/rk-rootfs-build](https://github.com/rockchip-linux/rk-rootfs-build/tree/master/packages-patches)
+is lineage only: it belongs to the historical upstream this repository
+was seeded from. The active build path is `README.rockchip` (fetch the
+release assets, then the documented script chain); the patches actually
+applied live in this tree's `packages-patches/`.
 
 ## License information
 
