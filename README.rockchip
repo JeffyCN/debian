@@ -13,6 +13,31 @@ target, using `scripts/rockchip-build-pkg.sh`.
 
 ## Host requirements
 
+## Rootless unshare mode & bundled tools
+
+For unprivileged CI/build hosts (with `uidmap` `newuidmap`/`newgidmap` and a
+65536-ID `/etc/subuid` + `/etc/subgid` range for the build user), pass
+`--mode unshare` or `ROCKCHIP_ROOTFS_MODE=unshare` to `mk-base-debian.sh`,
+`mk-rootfs.sh` (`mk-rootfs-trixie.sh`), and `mk-image.sh`:
+
+- `keyrings/debian-archive-keyring.gpg` (+ `.sha256`): bundled Debian archive
+  signing keyring verified fail-closed before bootstrap.
+- `tools/mmdebstrap` (+ `tools/mmdebstrap.sha256`): bundled `mmdebstrap 1.7.0`
+  extracted verbatim from official Debian `mmdebstrap_1.7.0-9_all.deb`
+  (`https://deb.debian.org/debian/pool/main/m/mmdebstrap/mmdebstrap_1.7.0-9_all.deb`,
+  `.deb` SHA256 `d4b5dd724a3f1f44652d366236f7ac15f83d0916fe35eab2b8b5a5f29922894f`,
+  `/usr/bin/mmdebstrap` SHA256 `be7c2808401655f738673e59a53fba75394987d4538f52c8424bcd4ffd818703`,
+  MIT/Expat license). `mk-base-debian.sh` prefers this pinned in-repo copy and
+  falls back to `PATH` only if absent.
+- `tools/unshare`: two-segment user+mount namespace wrapper (`inner 0` mapped
+  to the invoking user, `inner 1..65535` mapped to `/etc/sub[ug]id`) so rootfs
+  tar extraction and `dpkg`/`mmdebstrap` `chown` calls to system UIDs/GIDs
+  (e.g. `shadow` gid 42) succeed while output artifacts stay owned by the
+  invoking user. Includes `ROCKCHIP_UNSHARE_ACTIVE=1` re-entry protection,
+  a strict `-Ur`/`-m` flag whitelist, and `./tools/unshare --cleanup <dir>...`
+  to remove subuid-owned directories left by an interrupted build.
+
+
 Debian-based host (tested on Debian 12/13, x86_64), root or sudo:
 
 ```

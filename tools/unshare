@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Rootless two-segment user+mount namespace wrapper for Rockchip Debian builds.
+
+Modes:
+1. Wrapper mode (`unshare -Ur [-m|--mount] -- <cmd>...`):
+   Intercepts ONLY when:
+   - `ROCKCHIP_UNSHARE_ACTIVE` is not already set (re-entry guard), AND
+   - flags before `--` belong strictly to the whitelist `{"-Ur", "-m", "--mount"}`
+     with `-Ur` first.
+   Every other `unshare` call (e.g. mmdebstrap's `unshare --mount` preflight
+   or nested calls when `ROCKCHIP_UNSHARE_ACTIVE=1`) execs `/usr/bin/unshare`
+   untouched.
+2. Cleanup mode (`tools/unshare --cleanup <path> [path...]`):
+   Enters the same two-segment user+mount namespace and removes interrupted
+   build directories whose files are owned by mapped subuids/subgids.
+"""
+import ctypes
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+
+CLONE_NEWNS = 0x00020000
+CLONE_NEWUSER = 0x10000000
+REAL_UNSHARE = "/usr/bin/unshare"
+ALLOWED_WRAPPER_FLAGS = {"-Ur", "-m", "--mount"}
+
+
+def die(msg, code=3):
+    sys.stderr.write("rockchip-unshare: %s\n" % msg)
+    sys.exit(code)
+
+
+orig_args = sys.argv[1:]
+cleanup_mode = bool(orig_args and orig_args[0] == "--cleanup")
+
+if cleanup_mode:
+    targets = orig_args[1:]
+    if not targets:
+        die("usage: tools/unshare --cleanup <path> [path...]", 2)
+    for t in targets:
+        abs_t = os.path.abspath(t)
+        if abs_t in ("/", "/home", "/root", "/tmp", "/var", "/usr", "/etc"):
+            die("refusing unsafe cleanup target: %s" % abs_t, 2)
+    payload = ["/bin/rm", "-rf", "--"] + targets
+else:
+    if os.environ.get("ROCKCHIP_UNSHARE_ACTIVE") == "1":
+        os.execv(REAL_UNSHARE, [REAL_UNSHARE] + orig_args)
+    if not orig_args or orig_args[0] != "-Ur" or "--" not in orig_args:
+        os.execv(REAL_UNSHARE, [REAL_UNSHARE] + orig_args)
+    sep = orig_args.index("--")
+    flags = orig_args[:sep]
+    payload = orig_args[sep + 1:]
+    if not all(f in ALLOWED_WRAPPER_FLAGS for f in flags):
+        os.execv(REAL_UNSHARE, [REAL_UNSHARE] + orig_args)
+    if not payload:
+        die("no command payload after --", 2)
+
+
+def lookup_subid(path, uid_num, username):
+    if not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            fields = line.strip().split(":")
+            if len(fields) >= 3 and fields[0] in (username, str(uid_num)):
+                return int(fields[1]), int(fields[2])
+    return None
+
+
+uid = os.getuid()
+gid = os.getgid()
+if uid == 0:
+    os.execvp(payload[0], payload)
+
+try:
+    username = pwd.getpwuid(uid).pw_name
+except KeyError:
+    username = str(uid)
+
+sub_u = lookup_subid("/etc/subuid", uid, username)
+sub_g = lookup_subid("/etc/subgid", uid, username)
+has_uidmap_bins = bool(shutil.which("newuidmap") and shutil.which("newgidmap"))
+
+if not (sub_u and sub_g and has_uidmap_bins):
+    if cleanup_mode or os.environ.get("ROCKCHIP_UNSHARE_STRICT") == "1":
+        die("missing /etc/subuid, /etc/subgid, or newuidmap/newgidmap for %s" % username, 3)
+    os.execv(REAL_UNSHARE, [REAL_UNSHARE] + orig_args)
+
+subuid, uidcnt = sub_u
+subgid, gidcnt = sub_g
+if uidcnt < 65536 or gidcnt < 65536:
+    die("subuid/subgid range for %s must cover at least 65536 ids" % username, 3)
+
+map_u_cnt = min(uidcnt - 1, 65535)
+map_g_cnt = min(gidcnt - 1, 65535)
+
+sync_a_r, sync_a_w = os.pipe()
+sync_b_r, sync_b_w = os.pipe()
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+pid = os.fork()
+if pid == 0:
+    os.close(sync_a_r)
+    os.close(sync_b_w)
+    if libc.unshare(CLONE_NEWNS | CLONE_NEWUSER) != 0:
+        die("unshare(CLONE_NEWNS|CLONE_NEWUSER) failed: errno=%d" % ctypes.get_errno(), 4)
+    os.write(sync_a_w, b"U")
+    os.close(sync_a_w)
+    got = os.read(sync_b_r, 1)
+    os.close(sync_b_r)
+    if got != b"M":
+        die("parent failed to program uid/gid maps", 5)
+    os.setgid(0)
+    os.setuid(0)
+    os.environ["ROCKCHIP_UNSHARE_ACTIVE"] = "1"
+    os.execvp(payload[0], payload)
+    die("execvp(%s) failed" % payload[0], 6)
+
+os.close(sync_a_w)
+os.close(sync_b_r)
+got = os.read(sync_a_r, 1)
+os.close(sync_a_r)
+if got != b"U":
+    die("child exited before unshare", 7)
+
+uidmap = ["0", str(uid), "1", "1", str(subuid + 1), str(map_u_cnt)]
+gidmap = ["0", str(gid), "1", "1", str(subgid + 1), str(map_g_cnt)]
+try:
+    subprocess.run(["newuidmap", str(pid)] + uidmap, check=True)
+    subprocess.run(["newgidmap", str(pid)] + gidmap, check=True)
+except subprocess.CalledProcessError as exc:
+    os.write(sync_b_w, b"N")
+    os.close(sync_b_w)
+    die("newuidmap/newgidmap failed: %s" % exc, 8)
+
+os.write(sync_b_w, b"M")
+os.close(sync_b_w)
+_, status = os.waitpid(pid, 0)
+if hasattr(os, "waitstatus_to_exitcode"):
+    sys.exit(os.waitstatus_to_exitcode(status))
+sys.exit((status >> 8) if os.WIFEXITED(status) else 1)
